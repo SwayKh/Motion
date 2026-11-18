@@ -111,7 +111,7 @@ func TestRecoverInterruptedJobs(t *testing.T) {
 		t.Fatalf("request cancellation: %v", err)
 	}
 
-	manager := NewManager(jobs, 1)
+	manager := NewManager(jobs, videos, nil, 1)
 	if err := manager.Recover(); err != nil {
 		t.Fatalf("recover jobs: %v", err)
 	}

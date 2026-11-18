@@ -11,9 +11,11 @@ import (
 
 const sessionCookieName = "motion_session"
 
-func AuthMiddleware(database *sql.DB) func(http.Handler) http.Handler {
+func AuthMiddleware(database *sql.DB, cfg *config.Config) func(http.Handler) http.Handler {
+	if cfg == nil {
+		cfg = config.Load()
+	}
 	userStore := db.NewUserStore(database)
-	cfg := config.Load()
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
 
 	return func(next http.Handler) http.Handler {
@@ -51,9 +53,11 @@ func AuthMiddleware(database *sql.DB) func(http.Handler) http.Handler {
 	}
 }
 
-func OptionalAuthMiddleware(database *sql.DB) func(http.Handler) http.Handler {
+func OptionalAuthMiddleware(database *sql.DB, cfg *config.Config) func(http.Handler) http.Handler {
+	if cfg == nil {
+		cfg = config.Load()
+	}
 	userStore := db.NewUserStore(database)
-	cfg := config.Load()
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
 
 	return func(next http.Handler) http.Handler {

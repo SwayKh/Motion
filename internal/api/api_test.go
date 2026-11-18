@@ -18,11 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SwayKh/Motion/internal/config"
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/ffmpeg"
 	"github.com/SwayKh/Motion/internal/job"
 	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/storage"
 
 	"github.com/google/uuid"
 )
@@ -49,7 +51,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	store := db.NewVideoStore(database)
 	jobs := db.NewJobStore(database)
-	manager := job.NewManager(jobs, 2)
+	manager := job.NewManager(jobs, store, nil, 2)
 	server := httptest.NewServer(NewRouter(database, manager, ""))
 
 	t.Cleanup(func() {
@@ -114,6 +116,8 @@ type testEnv struct {
 	manager *job.Manager
 	server  *httptest.Server
 	client  *http.Client
+	cfg     *config.Config
+	st      *storage.Manager
 }
 
 func (e *testEnv) startManager(t *testing.T) {

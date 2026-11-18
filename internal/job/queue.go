@@ -3,17 +3,19 @@ package job
 import (
 	"context"
 	"os"
-	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/storage"
 )
 
 type Manager struct {
 	jobs    *db.JobStore
+	videos  *db.VideoStore
+	st      *storage.Manager
 	workers int
 
 	ctx    context.Context
@@ -26,13 +28,21 @@ type Manager struct {
 	pendingCancels map[string]struct{}
 }
 
-func NewManager(jobs *db.JobStore, workers int) *Manager {
+// NewManager builds a job manager. The video store is used to load source
+// records (and to verify ownership of referenced clips/audio) and the storage
+// manager resolves and decrypts files.
+func NewManager(jobs *db.JobStore, videos *db.VideoStore, st *storage.Manager, workers int) *Manager {
 	if workers < 1 {
 		workers = 1
+	}
+	if st == nil {
+		st = storage.Default()
 	}
 
 	return &Manager{
 		jobs:           jobs,
+		videos:         videos,
+		st:             st,
 		workers:        workers,
 		wake:           make(chan struct{}, workers),
 		jobCancels:     make(map[string]context.CancelFunc),
@@ -110,17 +120,26 @@ func (m *Manager) unregisterCancel(jobID string) {
 	m.cancelMu.Unlock()
 }
 
-func removeJobArtifacts(job *models.Job) {
+// RemoveArtifacts deletes a job's output and scratch files from storage. It is
+// exported so the API layer can clean up files when a job or video is deleted.
+func RemoveArtifacts(job *models.Job, st *storage.Manager) {
+	removeJobArtifacts(job, st)
+}
+
+func removeJobArtifacts(job *models.Job, st *storage.Manager) {
 	if job == nil {
 		return
+	}
+	if st == nil {
+		st = storage.Default()
 	}
 
 	paths := []string{
 		job.OutputPath,
-		filepath.Join("outputs", job.ID+".mp4"),
-		filepath.Join("outputs", job.ID+".mp3"),
-		filepath.Join("outputs", "."+job.ID+".part.mp4"),
-		filepath.Join("outputs", "."+job.ID+".part.mp3"),
+		st.OutputPath(job.ID + ".mp4"),
+		st.OutputPath(job.ID + ".mp3"),
+		st.OutputPath("." + job.ID + ".part.mp4"),
+		st.OutputPath("." + job.ID + ".part.mp3"),
 	}
 
 	seen := make(map[string]struct{}, len(paths))

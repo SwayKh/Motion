@@ -8,6 +8,7 @@ import (
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/storage"
 )
 
 const (
@@ -15,18 +16,24 @@ const (
 	cleanupRetention = 24 * time.Hour
 )
 
-func StartCleaner(store *db.VideoStore) {
+func StartCleaner(store *db.VideoStore, st *storage.Manager) {
+	if st == nil {
+		st = storage.Default()
+	}
 	ticker := time.NewTicker(cleanupInterval)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if err := cleanupExpired(store, time.Now()); err != nil {
+		if err := cleanupExpired(store, time.Now(), st); err != nil {
 			logger.Error.Printf("cleanup failed err=%v", err)
 		}
 	}
 }
 
-func cleanupExpired(store *db.VideoStore, now time.Time) error {
+func cleanupExpired(store *db.VideoStore, now time.Time, st *storage.Manager) error {
+	if st == nil {
+		st = storage.Default()
+	}
 	logger.Info.Println("cleanup started")
 	expiredBefore := now.Add(-cleanupRetention)
 
@@ -52,7 +59,7 @@ func cleanupExpired(store *db.VideoStore, now time.Time) error {
 			removeJobArtifacts(&models.Job{
 				ID:         cleanupJob.ID,
 				OutputPath: cleanupJob.OutputPath,
-			})
+			}, st)
 		}
 		removeFile(target.OriginalPath, target.VideoID, "upload")
 		removeFile(target.OutputPath, target.VideoID, "output")

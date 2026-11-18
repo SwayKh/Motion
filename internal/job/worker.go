@@ -52,7 +52,7 @@ func (m *Manager) runJob(job *models.Job) {
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			logger.Error.Printf("job=%s panicked err=%v", job.ID, recovered)
-			removeJobArtifacts(job)
+			removeJobArtifacts(job, m.st)
 			if m.ctx.Err() != nil {
 				m.requeueOrCancel(job.ID)
 				return
@@ -63,27 +63,42 @@ func (m *Manager) runJob(job *models.Job) {
 
 	var req models.ProcessRequest
 	if err := json.Unmarshal([]byte(job.Operations), &req); err != nil || len(req.Operations) == 0 {
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		m.failOrCancel(job.ID, "invalid saved operations")
 		return
 	}
 
-	result, processErr := service.ProcessJob(ctx, job, req, func(progress float64) {
-		if err := m.jobs.UpdateProgress(job.ID, progress); err != nil {
-			logger.Error.Printf("job=%s progress update failed err=%v", job.ID, err)
-		}
+	video, err := m.videos.Get(job.VideoID)
+	if err != nil {
+		removeJobArtifacts(job, m.st)
+		m.failOrCancel(job.ID, "source video record is no longer available")
+		logger.Error.Printf("job=%s loading source video failed err=%v", job.ID, err)
+		return
+	}
+
+	result, processErr := service.ProcessJob(ctx, service.ProcessInput{
+		Job:     job,
+		Video:   video,
+		Storage: m.st,
+		Resolve: m.buildResolver(video),
+		Request: req,
+		OnProgress: func(progress float64) {
+			if err := m.jobs.UpdateProgress(job.ID, progress); err != nil {
+				logger.Error.Printf("job=%s progress update failed err=%v", job.ID, err)
+			}
+		},
 	})
 
 	current, err := m.jobs.Get(job.ID)
 	if err != nil {
 		logger.Error.Printf("job=%s reload after processing failed err=%v", job.ID, err)
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		return
 	}
 
 	switch {
 	case current.Status == models.StatusCancelRequested:
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		if _, _, err := m.jobs.MarkCancelled(job.ID); err != nil {
 			logger.Error.Printf("job=%s cancellation update failed err=%v", job.ID, err)
 		}
@@ -91,31 +106,31 @@ func (m *Manager) runJob(job *models.Job) {
 		return
 
 	case current.Status == models.StatusCancelled:
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		return
 
 	case m.ctx.Err() != nil:
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		m.requeueOrCancel(job.ID)
 		return
 
 	case processErr != nil:
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		m.failOrCancel(job.ID, processErr.Error())
 		return
 	}
 
-	updated, ok, err := m.jobs.Complete(job.ID, result.OutputPath)
+	updated, ok, err := m.jobs.CompleteWithOutput(job.ID, result.OutputPath, result.Encrypted, result.EncKey)
 	if err != nil {
 		logger.Error.Printf("job=%s completion update failed err=%v", job.ID, err)
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		m.failOrCancel(job.ID, "failed to save processing result")
 		return
 	}
 	if !ok {
 		// Cancellation won the race with completion. Never leave an output
 		// that the database does not consider complete.
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 		current, getErr := m.jobs.Get(job.ID)
 		if getErr == nil && current.Status == models.StatusCancelRequested {
 			if _, _, markErr := m.jobs.MarkCancelled(job.ID); markErr != nil {
@@ -131,6 +146,34 @@ func (m *Manager) runJob(job *models.Job) {
 		updated.VideoID,
 		result.OutputType,
 	)
+}
+
+// buildResolver returns a SourceResolver that only exposes videos owned by the
+// same user as the primary video. This prevents an operation from reading
+// another account's media even if a crafted request references it.
+func (m *Manager) buildResolver(primary *models.Video) service.SourceResolver {
+	owner := ""
+	if primary != nil && primary.UserID != nil {
+		owner = *primary.UserID
+	}
+
+	return func(videoID string) (*models.Video, error) {
+		if primary != nil && (videoID == "" || videoID == primary.ID) {
+			return primary, nil
+		}
+		video, err := m.videos.Get(videoID)
+		if err != nil {
+			return nil, err
+		}
+		videoOwner := ""
+		if video.UserID != nil {
+			videoOwner = *video.UserID
+		}
+		if videoOwner != owner {
+			return nil, fmt.Errorf("video %s is not accessible", videoID)
+		}
+		return video, nil
+	}
 }
 
 func (m *Manager) failOrCancel(jobID, message string) {
@@ -191,7 +234,7 @@ func (m *Manager) Recover() error {
 
 	for i := range interrupted {
 		job := &interrupted[i]
-		removeJobArtifacts(job)
+		removeJobArtifacts(job, m.st)
 
 		if job.Status == models.StatusCancelRequested {
 			if _, _, err := m.jobs.MarkCancelled(job.ID); err != nil {

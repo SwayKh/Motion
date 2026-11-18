@@ -11,6 +11,7 @@ import (
 	"github.com/SwayKh/Motion/internal/config"
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/email"
+	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
 	"github.com/SwayKh/Motion/internal/rate"
 
@@ -41,13 +42,13 @@ func clearSessionCookie(w http.ResponseWriter, secure bool) {
 	})
 }
 
-func RegisterHandler(database *sql.DB, cfg *config.Config, regLimiter *rate.Limiter) http.HandlerFunc {
+func RegisterHandler(database *sql.DB, cfg *config.Config, regLimiter *rate.Limiter, sender email.Sender) http.HandlerFunc {
 	userStore := db.NewUserStore(database)
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if regLimiter != nil {
-			if !regLimiter.Allow(rate.KeyFromRequest(r)) {
+			if !regLimiter.Allow(rate.ClientIP(r, cfg.TrustedProxies)) {
 				writeError(w, http.StatusTooManyRequests, "too many requests")
 				return
 			}
@@ -127,10 +128,19 @@ func RegisterHandler(database *sql.DB, cfg *config.Config, regLimiter *rate.Limi
 		}
 		setSessionCookie(w, token, cfg.SecureCookies, int(cfg.SessionTTL.Seconds()))
 
+		// When verification is required, send the confirmation link. Failures
+		// must not block account creation; the user can request a new link.
+		if cfg.RequireEmailVerification {
+			if err := issueVerificationEmail(database, cfg, sender, user); err != nil {
+				logger.Error.Printf("sending verification email for user=%s: %v", user.ID, err)
+			}
+		}
+
 		writeJSON(w, http.StatusCreated, map[string]any{
 			"user": map[string]any{
-				"id":    user.ID,
-				"email": user.Email,
+				"id":            user.ID,
+				"email":         user.Email,
+				"emailVerified": user.EmailVerified,
 			},
 		})
 	}
@@ -142,7 +152,7 @@ func LoginHandler(database *sql.DB, cfg *config.Config, loginLimiter *rate.Limit
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if loginLimiter != nil {
-			if !loginLimiter.Allow(rate.KeyFromRequest(r)) {
+			if !loginLimiter.Allow(rate.ClientIP(r, cfg.TrustedProxies)) {
 				writeError(w, http.StatusTooManyRequests, "too many requests")
 				return
 			}
@@ -294,7 +304,7 @@ func RequestPasswordResetHandler(database *sql.DB, cfg *config.Config, resetLimi
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if resetLimiter != nil {
-			if !resetLimiter.Allow(rate.KeyFromRequest(r)) {
+			if !resetLimiter.Allow(rate.ClientIP(r, cfg.TrustedProxies)) {
 				writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 				return
 			}

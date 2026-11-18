@@ -267,7 +267,7 @@ func TestCleanupDeletesOnlyFullyExpiredVideos(t *testing.T) {
 	cancelledVideo := addCleanupVideo(t, env, "cancelled", models.StatusCancelled)
 	ageVideo(t, env, cancelledVideo.ID, old)
 
-	if err := cleanupExpired(env.videos, now); err != nil {
+	if err := cleanupExpired(env.videos, now, nil); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
 
@@ -377,7 +377,7 @@ func TestCleanupKeepsFilesWhenDatabaseDeleteFails(t *testing.T) {
 		t.Fatalf("create cleanup blocker: %v", err)
 	}
 
-	if err := cleanupExpired(env.videos, now); err == nil {
+	if err := cleanupExpired(env.videos, now, nil); err == nil {
 		t.Fatal("cleanup succeeded despite database deletion failure")
 	}
 
@@ -395,7 +395,7 @@ func TestCleanupKeepsFilesWhenDatabaseDeleteFails(t *testing.T) {
 	if _, err := env.database.Exec("DROP TRIGGER block_cleanup"); err != nil {
 		t.Fatalf("drop cleanup blocker: %v", err)
 	}
-	if err := cleanupExpired(env.videos, now); err != nil {
+	if err := cleanupExpired(env.videos, now, nil); err != nil {
 		t.Fatalf("cleanup after unblocking: %v", err)
 	}
 	requireCleanupVideoMissing(t, env, video.ID)
@@ -442,7 +442,7 @@ func TestCleanupConcurrentQueueAndDelete(t *testing.T) {
 	cleanupDone := make(chan error, 1)
 	go func() {
 		<-start
-		cleanupDone <- cleanupExpired(env.videos, now)
+		cleanupDone <- cleanupExpired(env.videos, now, nil)
 	}()
 
 	close(start)
