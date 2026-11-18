@@ -16,6 +16,7 @@ var (
 	ErrJobNotFound       = errors.New("job not found")
 	ErrActiveJob         = errors.New("video already has an active job")
 	ErrJobNotCancellable = errors.New("job cannot be cancelled")
+	ErrQuotaExceeded     = errors.New("job quota exceeded")
 )
 
 type JobStore struct {
@@ -40,7 +41,9 @@ const jobColumns = `
 	created_at,
 	started_at,
 	finished_at,
-	cancel_requested_at
+	cancel_requested_at,
+	COALESCE(encrypted, 0),
+	COALESCE(enc_key, '')
 `
 
 func scanJob(row rowScanner) (*models.Job, error) {
@@ -50,6 +53,8 @@ func scanJob(row rowScanner) (*models.Job, error) {
 		startedAt         sql.NullTime
 		finishedAt        sql.NullTime
 		cancelRequestedAt sql.NullTime
+		encrypted         sql.NullInt64
+		encKey            sql.NullString
 	)
 
 	err := row.Scan(
@@ -67,6 +72,8 @@ func scanJob(row rowScanner) (*models.Job, error) {
 		&startedAt,
 		&finishedAt,
 		&cancelRequestedAt,
+		&encrypted,
+		&encKey,
 	)
 	if err != nil {
 		return nil, err
@@ -76,6 +83,9 @@ func scanJob(row rowScanner) (*models.Job, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	job.Encrypted = encrypted.Int64 == 1
+	job.EncKey = encKey.String
 
 	if startedAt.Valid {
 		value := startedAt.Time
@@ -94,6 +104,16 @@ func scanJob(row rowScanner) (*models.Job, error) {
 }
 
 func (s *JobStore) CreateQueued(videoID, operations string) (*models.Job, error) {
+	return s.createQueued(videoID, operations, 0, 0)
+}
+
+// CreateQueuedLimited creates a queued job while enforcing per-user and global
+// active-job limits atomically inside the same transaction.
+func (s *JobStore) CreateQueuedLimited(videoID, operations string, perUserLimit, globalLimit int) (*models.Job, error) {
+	return s.createQueued(videoID, operations, perUserLimit, globalLimit)
+}
+
+func (s *JobStore) createQueued(videoID, operations string, perUserLimit, globalLimit int) (*models.Job, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("starting job creation: %w", err)
@@ -132,9 +152,37 @@ func (s *JobStore) CreateQueued(videoID, operations string) (*models.Job, error)
 		return nil, ErrActiveJob
 	}
 
-	jobID := uuid.NewString()
 	var userID sql.NullString
 	_ = tx.QueryRow(`SELECT user_id FROM videos WHERE id = ?`, videoID).Scan(&userID)
+
+	if perUserLimit > 0 && userID.Valid {
+		var userActive int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM jobs
+			WHERE user_id = ? AND status IN ('queued', 'processing', 'cancel_requested')
+		`, userID.String).Scan(&userActive); err != nil {
+			return nil, fmt.Errorf("checking per-user job quota: %w", err)
+		}
+		if userActive >= perUserLimit {
+			return nil, ErrQuotaExceeded
+		}
+	}
+	if globalLimit > 0 {
+		var globalActive int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM jobs
+			WHERE status IN ('queued', 'processing', 'cancel_requested')
+		`).Scan(&globalActive); err != nil {
+			return nil, fmt.Errorf("checking global job quota: %w", err)
+		}
+		if globalActive >= globalLimit {
+			return nil, ErrQuotaExceeded
+		}
+	}
+
+	jobID := uuid.NewString()
 	_, err = tx.Exec(`
 		INSERT INTO jobs (
 			id,
@@ -225,6 +273,48 @@ func (s *JobStore) List(limit int) ([]models.Job, error) {
 	return collectJobs(rows)
 }
 
+// ListAll returns every job. It is used by the encrypt-media migration command.
+func (s *JobStore) ListAll() ([]models.Job, error) {
+	rows, err := s.db.Query(`
+		SELECT ` + jobColumns + `
+		FROM jobs
+		ORDER BY created_at ASC, id ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("listing all jobs: %w", err)
+	}
+	defer rows.Close()
+
+	return collectJobs(rows)
+}
+
+// SetOutputEncryption records the encryption state of a job's output file.
+func (s *JobStore) SetOutputEncryption(id string, encrypted bool, key string) error {
+	if _, err := s.db.Exec(`
+		UPDATE jobs SET encrypted = ?, enc_key = ? WHERE id = ?
+	`, boolToInt(encrypted), nullText(key), id); err != nil {
+		return fmt.Errorf("updating job encryption %s: %w", id, err)
+	}
+	return nil
+}
+
+// ListByUser returns the jobs owned by a user, newest first.
+func (s *JobStore) ListByUser(userID string) ([]models.Job, error) {
+	rows, err := s.db.Query(`
+		SELECT `+jobColumns+`
+		FROM jobs
+		WHERE user_id = ?
+		ORDER BY created_at DESC, id DESC
+		LIMIT 200
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("listing jobs for user %s: %w", userID, err)
+	}
+	defer rows.Close()
+
+	return collectJobs(rows)
+}
+
 func (s *JobStore) ListForVideo(videoID string) ([]models.Job, error) {
 	rows, err := s.db.Query(`
 		SELECT `+jobColumns+`
@@ -297,6 +387,8 @@ func (s *JobStore) ClaimNext() (*models.Job, error) {
 			finished_at = NULL,
 			cancel_requested_at = NULL,
 			output_path = NULL,
+			encrypted = 0,
+			enc_key = NULL,
 			error = NULL
 		WHERE id = (
 			SELECT id
@@ -444,9 +536,11 @@ func (s *JobStore) RequestCancel(id string) (*models.Job, bool, error) {
 		SET
 			status = ?,
 			progress = CASE WHEN ? = 'cancelled' THEN 0 ELSE progress END,
-			output_path = CASE WHEN ? = 'cancelled' THEN NULL ELSE output_path END
+			output_path = CASE WHEN ? = 'cancelled' THEN NULL ELSE output_path END,
+			output_encrypted = CASE WHEN ? = 'cancelled' THEN 0 ELSE output_encrypted END,
+			output_enc_key = CASE WHEN ? = 'cancelled' THEN NULL ELSE output_enc_key END
 		WHERE id = ?
-	`, videoStatus, videoStatus, videoStatus, job.VideoID); err != nil {
+	`, videoStatus, videoStatus, videoStatus, videoStatus, videoStatus, job.VideoID); err != nil {
 		return nil, false, fmt.Errorf("updating video cancellation for job %s: %w", id, err)
 	}
 
@@ -467,6 +561,8 @@ func (s *JobStore) MarkCancelled(id string) (*models.Job, bool, error) {
 			status = ?,
 			finished_at = CURRENT_TIMESTAMP,
 			output_path = NULL,
+			encrypted = 0,
+			enc_key = NULL,
 			error = NULL
 		WHERE id = ? AND status IN ('queued', 'processing', 'cancel_requested')
 	`,
@@ -476,6 +572,12 @@ func (s *JobStore) MarkCancelled(id string) (*models.Job, bool, error) {
 }
 
 func (s *JobStore) Complete(id, outputPath string) (*models.Job, bool, error) {
+	return s.CompleteWithOutput(id, outputPath, false, "")
+}
+
+// CompleteWithOutput marks a job complete and records whether its output file
+// is encrypted at rest.
+func (s *JobStore) CompleteWithOutput(id, outputPath string, encrypted bool, encKey string) (*models.Job, bool, error) {
 	return s.finishTransition(
 		id,
 		"completed",
@@ -485,12 +587,16 @@ func (s *JobStore) Complete(id, outputPath string) (*models.Job, bool, error) {
 			status = ?,
 			progress = 100,
 			output_path = ?,
+			encrypted = ?,
+			enc_key = ?,
 			error = NULL,
 			finished_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND status = ?
 	`,
 		models.StatusCompleted,
 		outputPath,
+		boolToInt(encrypted),
+		nullText(encKey),
 		id,
 		models.StatusProcessing,
 	)
@@ -506,6 +612,8 @@ func (s *JobStore) Fail(id, message string) (*models.Job, bool, error) {
 			status = ?,
 			error = ?,
 			output_path = NULL,
+			encrypted = 0,
+			enc_key = NULL,
 			finished_at = CURRENT_TIMESTAMP
 		WHERE id = ? AND status = ?
 	`,
@@ -529,6 +637,8 @@ func (s *JobStore) Requeue(id string) (*models.Job, bool, error) {
 			finished_at = NULL,
 			cancel_requested_at = NULL,
 			output_path = NULL,
+			encrypted = 0,
+			enc_key = NULL,
 			error = NULL
 		WHERE id = ? AND status = ?
 	`,
@@ -565,6 +675,8 @@ func (s *JobStore) finishTransition(
 			status = ?,
 			progress = ?,
 			output_path = CASE WHEN ? = 'completed' THEN ? ELSE NULL END,
+			output_encrypted = CASE WHEN ? = 'completed' THEN ? ELSE 0 END,
+			output_enc_key = CASE WHEN ? = 'completed' THEN ? ELSE NULL END,
 			error = CASE WHEN ? = 'failed' THEN ? ELSE NULL END
 		WHERE id = ?
 	`,
@@ -572,6 +684,10 @@ func (s *JobStore) finishTransition(
 		job.Progress,
 		videoStatus,
 		job.OutputPath,
+		videoStatus,
+		boolToInt(job.Encrypted),
+		videoStatus,
+		nullText(job.EncKey),
 		videoStatus,
 		job.Error,
 		job.VideoID,
@@ -600,9 +716,61 @@ func (s *JobStore) Delete(id string) error {
 	return nil
 }
 
+// DeleteAndResetVideo removes a job and, when it produced the video's current
+// output, resets the video to the uploaded state so it no longer references a
+// file that is about to be deleted.
+func (s *JobStore) DeleteAndResetVideo(id string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var (
+		videoID    string
+		outputPath string
+	)
+	if err := tx.QueryRow(`SELECT video_id, COALESCE(output_path, '') FROM jobs WHERE id = ?`, id).Scan(&videoID, &outputPath); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return ErrJobNotFound
+		}
+		return fmt.Errorf("loading job %s for deletion: %w", id, err)
+	}
+
+	if _, err := tx.Exec(`DELETE FROM jobs WHERE id = ?`, id); err != nil {
+		return fmt.Errorf("deleting job %s: %w", id, err)
+	}
+
+	if outputPath != "" {
+		if _, err := tx.Exec(`
+			UPDATE videos
+			SET
+				status = ?,
+				progress = 0,
+				output_path = NULL,
+				output_encrypted = 0,
+				output_enc_key = NULL,
+				error = NULL
+			WHERE id = ? AND output_path = ?
+		`, models.StatusUploaded, videoID, outputPath); err != nil {
+			return fmt.Errorf("resetting video %s after job deletion: %w", videoID, err)
+		}
+	}
+
+	return tx.Commit()
+}
+
 func nullString(ns sql.NullString) interface{} {
 	if ns.Valid {
 		return ns.String
 	}
 	return nil
+}
+
+// nullText returns nil for an empty string so optional TEXT columns stay NULL.
+func nullText(s string) interface{} {
+	if s == "" {
+		return nil
+	}
+	return s
 }

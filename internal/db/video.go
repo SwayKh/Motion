@@ -56,7 +56,11 @@ const videoColumns = `
 	error,
 	created_at,
 	original_name,
-	file_size
+	file_size,
+	encrypted,
+	enc_key,
+	output_encrypted,
+	output_enc_key
 `
 
 type rowScanner interface {
@@ -76,6 +80,10 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 		width        sql.NullInt64
 		height       sql.NullInt64
 		fileSize     sql.NullInt64
+		encrypted    sql.NullInt64
+		encKey       sql.NullString
+		outEncrypted sql.NullInt64
+		outEncKey    sql.NullString
 	)
 
 	err := row.Scan(
@@ -93,6 +101,10 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 		&v.CreatedAt,
 		&originalName,
 		&fileSize,
+		&encrypted,
+		&encKey,
+		&outEncrypted,
+		&outEncKey,
 	)
 	if err != nil {
 		return nil, err
@@ -111,6 +123,10 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 	v.Width = int(width.Int64)
 	v.Height = int(height.Int64)
 	v.FileSize = fileSize.Int64
+	v.Encrypted = encrypted.Int64 == 1
+	v.EncKey = encKey.String
+	v.OutputEncrypted = outEncrypted.Int64 == 1
+	v.OutputEncKey = outEncKey.String
 
 	return &v, nil
 }
@@ -131,9 +147,11 @@ func (s *VideoStore) Create(video *models.Video) error {
 			progress,
 			duration,
 			width,
-			height
+			height,
+			encrypted,
+			enc_key
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		video.ID,
 		userID,
@@ -145,6 +163,8 @@ func (s *VideoStore) Create(video *models.Video) error {
 		video.Duration,
 		video.Width,
 		video.Height,
+		boolToInt(video.Encrypted),
+		nullText(video.EncKey),
 	)
 	if err != nil {
 		return fmt.Errorf("creating video %s: %w", video.ID, err)
@@ -190,6 +210,58 @@ func (s *VideoStore) List() ([]models.Video, error) {
 	`)
 	if err != nil {
 		return nil, fmt.Errorf("listing videos: %w", err)
+	}
+	defer rows.Close()
+
+	return collectVideos(rows)
+}
+
+// ListAll returns every video regardless of owner. It is used by the
+// encrypt-media migration command.
+func (s *VideoStore) ListAll() ([]models.Video, error) {
+	rows, err := s.db.Query(`
+		SELECT ` + videoColumns + `
+		FROM videos
+		ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, fmt.Errorf("listing all videos: %w", err)
+	}
+	defer rows.Close()
+
+	return collectVideos(rows)
+}
+
+// SetOriginalEncryption records the encryption state of a video's original file.
+func (s *VideoStore) SetOriginalEncryption(id string, encrypted bool, key string) error {
+	if _, err := s.db.Exec(`
+		UPDATE videos SET encrypted = ?, enc_key = ? WHERE id = ?
+	`, boolToInt(encrypted), nullText(key), id); err != nil {
+		return fmt.Errorf("updating original encryption for video %s: %w", id, err)
+	}
+	return nil
+}
+
+// SetOutputEncryption records the encryption state of a video's output file.
+func (s *VideoStore) SetOutputEncryption(id string, encrypted bool, key string) error {
+	if _, err := s.db.Exec(`
+		UPDATE videos SET output_encrypted = ?, output_enc_key = ? WHERE id = ?
+	`, boolToInt(encrypted), nullText(key), id); err != nil {
+		return fmt.Errorf("updating output encryption for video %s: %w", id, err)
+	}
+	return nil
+}
+
+// ListByUser returns the videos owned by a user, newest first.
+func (s *VideoStore) ListByUser(userID string) ([]models.Video, error) {
+	rows, err := s.db.Query(`
+		SELECT `+videoColumns+`
+		FROM videos
+		WHERE user_id = ?
+		ORDER BY created_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("listing videos for user %s: %w", userID, err)
 	}
 	defer rows.Close()
 

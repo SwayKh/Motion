@@ -58,6 +58,9 @@ func setup(db *sql.DB) error {
 		{version: 2, apply: migrateJobs},
 		{version: 3, apply: migrateAuth},
 		{version: 4, apply: migrateOwnership},
+		{version: 5, apply: migrateStorage},
+		{version: 6, apply: migrateEditProjects},
+		{version: 7, apply: migrateTimelineProjects},
 	}
 
 	for _, migration := range migrations {
