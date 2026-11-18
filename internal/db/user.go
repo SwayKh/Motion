@@ -69,6 +69,26 @@ func scanUser(row *sql.Row) (*models.User, error) {
 	return &u, nil
 }
 
+// MarkEmailVerified records that a user has confirmed ownership of their
+// address. It is idempotent.
+func (s *UserStore) MarkEmailVerified(userID string) error {
+	res, err := s.db.Exec(`
+		UPDATE users
+		SET email_verified = 1,
+		    email_verified_at = COALESCE(email_verified_at, CURRENT_TIMESTAMP),
+		    updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, userID)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrUserNotFound
+	}
+	return nil
+}
+
 func (s *UserStore) UpdatePassword(userID, passwordHash string) error {
 	res, err := s.db.Exec(`UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`, passwordHash, userID)
 	if err != nil {

@@ -106,3 +106,16 @@ func (s *SessionStore) RevokeAllExcept(userID, exceptSessionID string) error {
 	_, err := s.db.Exec(`UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL AND id != ?`, userID, exceptSessionID)
 	return err
 }
+
+// DeleteExpired removes sessions that expired or were revoked before the given
+// time. It is used by the periodic maintenance sweep.
+func (s *SessionStore) DeleteExpired(before time.Time) (int64, error) {
+	result, err := s.db.Exec(`
+		DELETE FROM sessions
+		WHERE expires_at < ? OR (revoked_at IS NOT NULL AND revoked_at < ?)
+	`, before, before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

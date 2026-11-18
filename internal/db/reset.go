@@ -67,3 +67,16 @@ func (s *ResetTokenStore) DeleteAllForUser(userID string) error {
 	_, err := s.db.Exec(`DELETE FROM password_reset_tokens WHERE user_id = ?`, userID)
 	return err
 }
+
+// DeleteExpired removes tokens that expired or were already used before the
+// given time.
+func (s *ResetTokenStore) DeleteExpired(before time.Time) (int64, error) {
+	result, err := s.db.Exec(`
+		DELETE FROM password_reset_tokens
+		WHERE expires_at < ? OR (used_at IS NOT NULL AND used_at < ?)
+	`, before, before)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected()
+}

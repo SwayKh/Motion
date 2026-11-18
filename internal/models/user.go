@@ -42,3 +42,14 @@ type PasswordResetToken struct {
 	UsedAt    *time.Time
 	CreatedAt time.Time
 }
+
+// EmailVerificationToken is a single-use token emailed to a user so they can
+// confirm ownership of their address.
+type EmailVerificationToken struct {
+	ID        string
+	TokenHash string
+	UserID    string
+	ExpiresAt time.Time
+	UsedAt    *time.Time
+	CreatedAt time.Time
+}
