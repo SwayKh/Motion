@@ -3,8 +3,6 @@ package validation
 import (
 	"fmt"
 	"math"
-	"strconv"
-	"strings"
 	"time"
 
 	"github.com/SwayKh/Motion/internal/ffmpeg"
@@ -12,7 +10,7 @@ import (
 )
 
 const (
-	MaxOperations = 10
+	MaxOperations = 20
 	MinSpeed      = 0.5
 	MaxSpeed      = 2.0
 )
@@ -30,6 +28,7 @@ func ValidateProcessRequest(video *models.Video, req models.ProcessRequest) erro
 	}
 
 	toAudioIndex := -1
+	concatSeen := false
 
 	for i, op := range req.Operations {
 		switch op.Type {
@@ -54,6 +53,26 @@ func ValidateProcessRequest(video *models.Video, req models.ProcessRequest) erro
 				)
 			}
 
+		case "slice":
+			err := validateTrim(video, op)
+			if err != nil {
+				return fmt.Errorf(
+					"operation %d slice invalid: %w",
+					i,
+					err,
+				)
+			}
+
+		case "remove_section":
+			err := validateTrim(video, op)
+			if err != nil {
+				return fmt.Errorf(
+					"operation %d remove_section invalid: %w",
+					i,
+					err,
+				)
+			}
+
 		case "speed":
 			err := validateSpeed(op)
 			if err != nil {
@@ -73,6 +92,33 @@ func ValidateProcessRequest(video *models.Video, req models.ProcessRequest) erro
 					err,
 				)
 			}
+
+		case "add_audio", "replace_audio":
+			if err := validateAudio(op); err != nil {
+				return fmt.Errorf(
+					"operation %d %s invalid: %w",
+					i,
+					op.Type,
+					err,
+				)
+			}
+
+		case "concat":
+			if concatSeen {
+				return fmt.Errorf(
+					"operation %d concat invalid: only one concat operation is allowed",
+					i,
+				)
+			}
+			concatSeen = true
+			if err := validateConcat(op); err != nil {
+				return fmt.Errorf(
+					"operation %d concat invalid: %w",
+					i,
+					err,
+				)
+			}
+
 		case "to_audio":
 			if toAudioIndex != -1 {
 				return fmt.Errorf(
@@ -110,7 +156,106 @@ func ValidateProcessRequest(video *models.Video, req models.ProcessRequest) erro
 		)
 	}
 
+	// concat rewrites the whole timeline by normalising and joining clips. Other
+	// operations would be silently ignored by the dispatcher, so reject them
+	// instead of returning a surprising result.
+	if concatSeen && len(req.Operations) != 1 {
+		return fmt.Errorf("concat must be the only operation")
+	}
+
 	return nil
+}
+
+func validateAudio(op models.Operation) error {
+	if op.AudioSourceID == "" {
+		return fmt.Errorf("an audio source video is required")
+	}
+	if op.AudioVolume < 0 {
+		return fmt.Errorf("audio volume must not be negative")
+	}
+	if op.AudioVolume > 10 {
+		return fmt.Errorf("audio volume is too large")
+	}
+	if op.Offset != "" {
+		if _, err := parseTimestamp(op.Offset); err != nil {
+			return fmt.Errorf("invalid offset")
+		}
+	}
+	if op.AudioStart != "" {
+		if _, err := parseTimestamp(op.AudioStart); err != nil {
+			return fmt.Errorf("invalid audio start")
+		}
+	}
+	if op.AudioEnd != "" {
+		if _, err := parseTimestamp(op.AudioEnd); err != nil {
+			return fmt.Errorf("invalid audio end")
+		}
+	}
+	if op.AudioStart != "" && op.AudioEnd != "" {
+		start, _ := parseTimestamp(op.AudioStart)
+		end, _ := parseTimestamp(op.AudioEnd)
+		if start >= end {
+			return fmt.Errorf("audio start must be before audio end")
+		}
+	}
+	return nil
+}
+
+func validateConcat(op models.Operation) error {
+	if len(op.Clips) < 2 {
+		return fmt.Errorf("concat requires at least two clips")
+	}
+	if len(op.Clips) > 20 {
+		return fmt.Errorf("concat supports at most 20 clips")
+	}
+	for i, clip := range op.Clips {
+		if clip.Start == "" && clip.End == "" {
+			continue
+		}
+		if clip.Start != "" {
+			if _, err := parseTimestamp(clip.Start); err != nil {
+				return fmt.Errorf("clip %d has an invalid start", i)
+			}
+		}
+		if clip.End != "" {
+			if _, err := parseTimestamp(clip.End); err != nil {
+				return fmt.Errorf("clip %d has an invalid end", i)
+			}
+		}
+		if clip.Start != "" && clip.End != "" {
+			start, _ := parseTimestamp(clip.Start)
+			end, _ := parseTimestamp(clip.End)
+			if start >= end {
+				return fmt.Errorf("clip %d start must be before end", i)
+			}
+		}
+	}
+	return nil
+}
+
+// ReferencedVideoIDs returns the IDs of videos other than the primary source
+// that an operation depends on. The API layer uses it to enforce ownership
+// before a job is queued.
+func ReferencedVideoIDs(videoID string, req models.ProcessRequest) []string {
+	seen := make(map[string]struct{})
+	var ids []string
+	add := func(id string) {
+		if id == "" || id == videoID {
+			return
+		}
+		if _, ok := seen[id]; ok {
+			return
+		}
+		seen[id] = struct{}{}
+		ids = append(ids, id)
+	}
+	for _, op := range req.Operations {
+		add(op.AudioSourceID)
+		for _, clip := range op.Clips {
+			add(clip.VideoID)
+		}
+	}
+	return ids
 }
 
 func validateFlip(op models.Operation) error {
@@ -185,55 +330,9 @@ func validateTrim(video *models.Video, op models.Operation) error {
 // parseTimestamp accepts plain seconds ("12", "12.5"), MM:SS, or HH:MM:SS
 // timestamps. Fractional seconds are supported in every form.
 func parseTimestamp(s string) (time.Duration, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return 0, fmt.Errorf("timestamp is empty")
-	}
-
-	seconds, err := parseSeconds(s)
+	seconds, err := ffmpeg.ParseTimecode(s)
 	if err != nil {
 		return 0, err
 	}
-	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
-		return 0, fmt.Errorf("timestamp must be a non-negative number")
-	}
-
 	return time.Duration(seconds * float64(time.Second)), nil
-}
-
-func parseSeconds(s string) (float64, error) {
-	if !strings.Contains(s, ":") {
-		return strconv.ParseFloat(s, 64)
-	}
-
-	parts := strings.Split(s, ":")
-	if len(parts) < 2 || len(parts) > 3 {
-		return 0, fmt.Errorf("invalid timestamp")
-	}
-
-	var total float64
-	for i, part := range parts {
-		part = strings.TrimSpace(part)
-		if part == "" {
-			return 0, fmt.Errorf("invalid timestamp")
-		}
-
-		value, err := strconv.ParseFloat(part, 64)
-		if err != nil {
-			return 0, fmt.Errorf("invalid timestamp")
-		}
-		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
-			return 0, fmt.Errorf("invalid timestamp")
-		}
-
-		// Minutes and seconds must be less than 60 when a larger unit is
-		// present.
-		if i > 0 && value >= 60 {
-			return 0, fmt.Errorf("invalid timestamp")
-		}
-
-		total = total*60 + value
-	}
-
-	return total, nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"math"
 	"strconv"
 	"strings"
 
@@ -187,6 +188,152 @@ func (p *Processor) Trim(start, end string) *Processor {
 		p.audioModified = true
 	}
 	return p
+}
+
+// Slice keeps only the [start, end] portion of the source. It is the segment
+// extraction counterpart of Trim and is kept as a distinct method so callers
+// can express intent without relying on Trim's historical name.
+func (p *Processor) Slice(start, end string) *Processor {
+	return p.Trim(start, end)
+}
+
+// RemoveSection deletes the [start, end] portion from the middle of the source
+// and joins the remaining head and tail into a single continuous stream.
+//
+// The select/aselect filters keep every frame outside the removed window and
+// the setpts/asetpts filters rebuild a gapless timeline, so the result plays as
+// one clip without needing an intermediate concat pass.
+func (p *Processor) RemoveSection(start, end string) *Processor {
+	startSec, startErr := ParseTimecode(start)
+	endSec, endErr := ParseTimecode(end)
+	if startErr != nil || endErr != nil {
+		// Invalid timestamps are rejected during validation; leave the graph
+		// untouched rather than emitting a malformed filter.
+		return p
+	}
+
+	expr := fmt.Sprintf("not(between(t,%s,%s))", formatSeconds(startSec), formatSeconds(endSec))
+	if p.video != nil {
+		p.video = p.video.
+			Filter("select", ffmpeg_go.Args{"expr=" + expr}).
+			Filter("setpts", ffmpeg_go.Args{"N/FRAME_RATE/TB"})
+		p.videoModified = true
+	}
+	if p.audio != nil {
+		p.audio = p.audio.
+			Filter("aselect", ffmpeg_go.Args{"expr=" + expr}).
+			Filter("asetpts", ffmpeg_go.Args{"N/SR/TB"})
+		p.audioModified = true
+	}
+	return p
+}
+
+// AudioInput describes an additional audio source mixed into the pipeline.
+type AudioInput struct {
+	Path string
+
+	Volume float64
+
+	OffsetSeconds float64
+	TrimStart     float64
+	TrimEnd       float64
+
+	// Mix controls whether the added audio is blended with the existing track
+	// (true) or replaces it (false).
+	Mix bool
+}
+
+// AddAudio attaches a secondary audio input. When Mix is true and the source
+// already has audio the two tracks are blended with amix; otherwise the added
+// track becomes the output audio.
+func (p *Processor) AddAudio(input AudioInput) *Processor {
+	if input.Path == "" {
+		return p
+	}
+
+	stream := ffmpeg_go.Input(input.Path).Audio()
+
+	if input.TrimStart > 0 || input.TrimEnd > 0 {
+		end := ""
+		if input.TrimEnd > 0 {
+			end = formatSeconds(input.TrimEnd)
+		}
+		stream = stream.
+			Filter("atrim", ffmpeg_go.Args{fmt.Sprintf("start=%s:end=%s", formatSeconds(input.TrimStart), end)}).
+			Filter("asetpts", ffmpeg_go.Args{"PTS-STARTPTS"})
+	}
+
+	if input.Volume > 0 && input.Volume != 1 {
+		stream = stream.Filter("volume", ffmpeg_go.Args{formatSeconds(input.Volume)})
+	}
+
+	if input.OffsetSeconds > 0 {
+		ms := fmt.Sprintf("%d", int(input.OffsetSeconds*1000))
+		stream = stream.Filter("adelay", ffmpeg_go.Args{fmt.Sprintf("delays=%s:%s", ms, ms)})
+	}
+
+	if input.Mix && p.audio != nil {
+		p.audio = ffmpeg_go.Filter(
+			[]*ffmpeg_go.Stream{p.audio, stream},
+			"amix",
+			ffmpeg_go.Args{"inputs=2", "duration=longest", "dropout_transition=0", "normalize=0"},
+		)
+	} else {
+		p.audio = stream
+	}
+
+	p.audioModified = true
+	p.hasAudio = true
+	return p
+}
+
+func formatSeconds(value float64) string {
+	return strconv.FormatFloat(value, 'f', -1, 64)
+}
+
+// ParseTimecode accepts plain seconds ("12", "12.5"), MM:SS, or HH:MM:SS
+// timestamps and returns the value in seconds. It is shared by validation and
+// the filter builder so both interpret timestamps identically.
+func ParseTimecode(s string) (float64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return 0, fmt.Errorf("timestamp is empty")
+	}
+	if !strings.Contains(s, ":") {
+		value, err := strconv.ParseFloat(s, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+			return 0, fmt.Errorf("timestamp must be a non-negative number")
+		}
+		return value, nil
+	}
+
+	parts := strings.Split(s, ":")
+	if len(parts) < 2 || len(parts) > 3 {
+		return 0, fmt.Errorf("invalid timestamp")
+	}
+
+	var total float64
+	for i, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		value, err := strconv.ParseFloat(part, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		if math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		if i > 0 && value >= 60 {
+			return 0, fmt.Errorf("invalid timestamp")
+		}
+		total = total*60 + value
+	}
+	return total, nil
 }
 
 // escapeFilterValue escapes characters that the filtergraph parser would
