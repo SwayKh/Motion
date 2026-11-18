@@ -143,7 +143,8 @@ if (changePassForm) {
     const currentPassword = document.getElementById("currentPassword").value;
     const newPassword = document.getElementById("newPassword").value;
     const newPasswordConfirm = document.getElementById("newPasswordConfirm").value;
-    const msg = document.getElementById("passMsg");
+    const msg = document.getElementById("passMsg") || document.getElementById("error");
+    if (!msg) return;
     msg.textContent = "";
     if (newPassword !== newPasswordConfirm) {
       msg.style.color = "var(--danger)";

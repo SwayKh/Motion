@@ -23,7 +23,10 @@ function apiFetch(url, options = {}) {
 (() => {
   "use strict";
 
-  const MAX_OPERATIONS = 10;
+  const MAX_OPERATIONS = 20;
+  const ALLOWED_EXTENSIONS = [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg", ".mpg", ".3gp"];
+  const ACTIVE_STATUSES = ["queued", "processing", "cancel_requested"];
+  const POLL_INTERVAL_MS = 1500;
   const OPERATION_DEFS = [
     { type: "trim", name: "Trim", desc: "Cut start and end times", icon: "trim" },
     { type: "speed", name: "Speed", desc: "Change playback speed", icon: "speed" },
@@ -37,11 +40,14 @@ function apiFetch(url, options = {}) {
     userInfo: document.getElementById("userInfo"),
     logoutBtnTop: document.getElementById("logoutBtnTop"),
     backendStatus: document.getElementById("backendStatus"),
+    verifyBanner: document.getElementById("verifyBanner"),
+    verifyResendBtn: document.getElementById("verifyResendBtn"),
     videoSelectBtn: document.getElementById("videoSelectBtn"),
     videoSelectLabel: document.getElementById("videoSelectLabel"),
     videoSelectMenu: document.getElementById("videoSelectMenu"),
     videoSelectList: document.getElementById("videoSelectList"),
     videoSelectEmpty: document.getElementById("videoSelectEmpty"),
+    refreshLibraryBtn: document.getElementById("refreshLibraryBtn"),
     openUploadFromMenu: document.getElementById("openUploadFromMenu"),
     uploadQuickBtn: document.getElementById("uploadQuickBtn"),
     toolsGrid: document.getElementById("toolsGrid"),
@@ -76,6 +82,8 @@ function apiFetch(url, options = {}) {
     uploadProgressFill: document.getElementById("uploadProgressFill"),
     uploadStatusText: document.getElementById("uploadStatusText"),
     uploadPercent: document.getElementById("uploadPercent"),
+    deleteVideoBtn: document.getElementById("deleteVideoBtn"),
+    openEditorWithVideoBtn: document.getElementById("openEditorWithVideoBtn"),
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -86,8 +94,13 @@ function apiFetch(url, options = {}) {
     activeTool: null,
     toolConfig: {},
     latestJob: null,
+    selectedJobId: null,
     history: [],
     previewMode: "original",
+    pollTimer: null,
+    verifying: false,
+    currentUser: null,
+    requireEmailVerification: false,
   };
 
   function iconSvg(name) {
@@ -147,12 +160,30 @@ function apiFetch(url, options = {}) {
       if (!res.ok) return;
       const data = await res.json();
       if (els.userInfo && data.user?.email) els.userInfo.textContent = data.user.email;
+      state.currentUser = data.user || null;
+      renderVerifyBanner(state.currentUser);
     } catch (e) {}
   }
 
-  function setBackendState(state) {
+  async function loadConfig() {
+    try {
+      const res = await apiFetch("/api/config", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      state.requireEmailVerification = !!data.requireEmailVerification;
+      renderVerifyBanner(state.currentUser);
+    } catch (e) {}
+  }
+
+  function renderVerifyBanner(user) {
+    if (!els.verifyBanner) return;
+    const required = state.requireEmailVerification && user && user.emailVerified === false;
+    els.verifyBanner.classList.toggle("hidden", !required);
+  }
+
+  function setBackendState(value) {
     if (!els.backendStatus) return;
-    els.backendStatus.dataset.state = state;
+    els.backendStatus.dataset.state = value;
   }
 
   async function checkBackend() {
@@ -333,7 +364,7 @@ function apiFetch(url, options = {}) {
       const btn = document.createElement("button");
       btn.className = "video-select-item" + (v.id === state.selectedId ? " is-active" : "");
       btn.type = "button";
-      btn.innerHTML = `<div class="video-select-name">${escapeHtml(v.name || v.id)}</div><div class="video-select-meta">${v.status || ""}</div>`;
+      btn.innerHTML = `<div class="video-select-name">${escapeHtml(v.name || v.id)}</div><div class="video-select-meta">${escapeHtml(v.status || "")}</div>`;
       btn.addEventListener("click", () => {
         selectVideo(v.id);
         if (els.videoSelectMenu) els.videoSelectMenu.classList.add("hidden");
@@ -349,13 +380,54 @@ function apiFetch(url, options = {}) {
     if (els.videoSelectLabel) els.videoSelectLabel.textContent = v?.name || id;
     state.edits = [];
     state.latestJob = null;
+    state.selectedJobId = null;
     state.history = [];
+    stopPolling();
     renderEdits();
     updateProcessState();
     renderPreview();
     renderJob();
+    renderHistory();
     loadHistory(id);
     renderVideoSelector();
+    updateVideoActions();
+  }
+
+  function updateVideoActions() {
+    if (els.deleteVideoBtn) els.deleteVideoBtn.disabled = !state.selectedId;
+    if (els.openEditorWithVideoBtn) els.openEditorWithVideoBtn.disabled = !state.selectedId;
+  }
+
+  async function deleteSelectedVideo() {
+    if (!state.selectedId) return;
+    const v = state.videos.get(state.selectedId);
+    if (!confirm("Delete " + ((v && v.name) || "this video") + "? This cannot be undone.")) return;
+    const id = state.selectedId;
+    try {
+      const res = await apiFetch("/videos/" + encodeURIComponent(id), { method: "DELETE" });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        toast(data.error || "Could not delete video", "error");
+        return;
+      }
+      toast("Video deleted", "success");
+      state.selectedId = null;
+      state.edits = [];
+      state.history = [];
+      state.latestJob = null;
+      state.selectedJobId = null;
+      stopPolling();
+      if (els.videoSelectLabel) els.videoSelectLabel.textContent = "Choose or upload a video";
+      renderEdits();
+      updateProcessState();
+      renderPreview();
+      renderJob();
+      renderHistory();
+      updateVideoActions();
+      await loadVideos();
+    } catch (e) {
+      toast("Could not delete video", "error");
+    }
   }
 
   if (els.videoSelectBtn) {
@@ -387,6 +459,13 @@ function apiFetch(url, options = {}) {
   if (els.browseBtn && els.fileInput) {
     els.browseBtn.addEventListener("click", () => els.fileInput.click());
   }
+  if (els.refreshLibraryBtn) {
+    els.refreshLibraryBtn.addEventListener("click", async () => {
+      await loadVideos();
+      if (state.selectedId) await loadHistory(state.selectedId);
+      toast("Library refreshed", "success");
+    });
+  }
 
   if (els.dropzone && els.fileInput) {
     els.dropzone.addEventListener("click", (e) => {
@@ -405,8 +484,18 @@ function apiFetch(url, options = {}) {
     });
   }
 
+  function hasAllowedExtension(name) {
+    const idx = String(name || "").lastIndexOf(".");
+    if (idx < 0) return false;
+    return ALLOWED_EXTENSIONS.includes(name.slice(idx).toLowerCase());
+  }
+
   async function uploadFile(file) {
     if (!file) return;
+    if (!hasAllowedExtension(file.name)) {
+      toast("Unsupported file type. Use MP4, MOV, MKV, WebM, AVI, M4V, MPEG or 3GP.", "error");
+      return;
+    }
     if (file.size > 150 * 1024 * 1024) {
       toast("File too large (150 MB max)", "error");
       return;
@@ -443,6 +532,34 @@ function apiFetch(url, options = {}) {
     }
   }
 
+  // Resolve the media element and URL for the current preview mode. When a
+  // specific completed job is selected, preview that job's output rather than
+  // the video's latest output.
+  function resolvePreviewSource() {
+    const video = state.videos.get(state.selectedId);
+    if (!video) return null;
+
+    if (state.previewMode === "output") {
+      if (state.selectedJobId) {
+        const job = state.history.find((j) => j.id === state.selectedJobId);
+        if (job && job.status === "completed" && job.hasOutput) {
+          return { url: `/jobs/${encodeURIComponent(job.id)}/output`, type: job.outputType || "video" };
+        }
+      }
+      if (video.status === "completed" && video.hasOutput) {
+        return { url: `/videos/${encodeURIComponent(video.id)}/output`, type: video.outputType || "video" };
+      }
+    }
+    return { url: `/videos/${encodeURIComponent(video.id)}/original`, type: "video" };
+  }
+
+  function previewMarkup(source) {
+    if (source.type === "audio") {
+      return `<audio src="${source.url}" controls playsinline></audio>`;
+    }
+    return `<video src="${source.url}" controls playsinline></video>`;
+  }
+
   function renderPreview() {
     if (!els.previewBody) return;
     const video = state.videos.get(state.selectedId);
@@ -450,13 +567,7 @@ function apiFetch(url, options = {}) {
       els.previewBody.innerHTML = '<div class="preview-empty">Select a video to preview</div>';
       return;
     }
-    const canOutput = video.status === "completed" && video.hasOutput;
-    const mode = state.previewMode === "output" && canOutput ? "output" : (state.previewMode === "output" && !canOutput ? "original" : state.previewMode);
-    if (mode === "output" && canOutput) {
-      els.previewBody.innerHTML = `<video src="/videos/${encodeURIComponent(video.id)}/output" controls playsinline></video>`;
-    } else {
-      els.previewBody.innerHTML = `<video src="/videos/${encodeURIComponent(video.id)}/original" controls playsinline></video>`;
-    }
+    els.previewBody.innerHTML = previewMarkup(resolvePreviewSource());
   }
 
   function renderPreviewModal() {
@@ -466,13 +577,7 @@ function apiFetch(url, options = {}) {
       els.previewModalBody.innerHTML = '<div class="preview-empty">No video</div>';
       return;
     }
-    const canOutput = video.status === "completed" && video.hasOutput;
-    const mode = state.previewMode === "output" && canOutput ? "output" : (state.previewMode === "output" && !canOutput ? "original" : state.previewMode);
-    if (mode === "output" && canOutput) {
-      els.previewModalBody.innerHTML = `<video src="/videos/${encodeURIComponent(video.id)}/output" controls playsinline></video>`;
-    } else {
-      els.previewModalBody.innerHTML = `<video src="/videos/${encodeURIComponent(video.id)}/original" controls playsinline></video>`;
-    }
+    els.previewModalBody.innerHTML = previewMarkup(resolvePreviewSource());
   }
 
   els.toggleBtns.forEach((btn) => {
@@ -496,16 +601,100 @@ function apiFetch(url, options = {}) {
   if (els.closePreviewModal) els.closePreviewModal.addEventListener("click", () => els.previewModal?.classList.add("hidden"));
   if (els.previewModalBackdrop) els.previewModalBackdrop.addEventListener("click", () => els.previewModal?.classList.add("hidden"));
 
-  async function loadHistory(id) {
+  function hasActiveJobs() {
+    return state.history.some((j) => ACTIVE_STATUSES.includes(j.status));
+  }
+
+  function stopPolling() {
+    if (state.pollTimer) {
+      clearInterval(state.pollTimer);
+      state.pollTimer = null;
+    }
+  }
+
+  function startPolling() {
+    if (state.pollTimer) return;
+    if (!hasActiveJobs()) return;
+    state.pollTimer = setInterval(async () => {
+      const id = state.selectedId;
+      if (!id) {
+        stopPolling();
+        return;
+      }
+      await loadHistory(id, { poll: true });
+      if (!hasActiveJobs()) {
+        stopPolling();
+        await loadVideos();
+        renderPreview();
+        renderVideoSelector();
+      }
+    }, POLL_INTERVAL_MS);
+  }
+
+  async function loadHistory(id, options = {}) {
     try {
       const res = await apiFetch(`/jobs?videoId=${encodeURIComponent(id)}`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
       state.history = Array.isArray(data) ? data : [];
-      if (state.history.length > 0) state.latestJob = state.history[0];
+      if (state.history.length > 0) {
+        // Prefer the newest active job as the "latest" result; otherwise the
+        // newest job.
+        state.latestJob = state.history.find((j) => ACTIVE_STATUSES.includes(j.status)) || state.history[0];
+      } else {
+        state.latestJob = null;
+      }
+      if (state.selectedJobId && !state.history.some((j) => j.id === state.selectedJobId)) {
+        state.selectedJobId = null;
+      }
       renderJob();
       renderHistory();
+      renderPreview();
+      if (options.poll) return;
+      if (hasActiveJobs()) startPolling();
     } catch (e) {}
+  }
+
+  async function cancelJob(id) {
+    try {
+      const res = await apiFetch(`/jobs/${encodeURIComponent(id)}/cancel`, { method: "POST" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Could not cancel job", "error");
+        return;
+      }
+      toast("Cancellation requested", "success");
+      if (state.selectedId) {
+        await loadHistory(state.selectedId);
+      }
+    } catch (e) {
+      toast("Could not cancel job", "error");
+    }
+  }
+
+  async function deleteJob(id) {
+    try {
+      const res = await apiFetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({}));
+        toast(err.error || "Could not delete job", "error");
+        return;
+      }
+      toast("Job deleted", "success");
+      if (state.selectedId) {
+        await loadHistory(state.selectedId);
+      }
+      await loadVideos();
+    } catch (e) {
+      toast("Could not delete job", "error");
+    }
+  }
+
+  function selectJobPreview(id) {
+    state.selectedJobId = id;
+    state.previewMode = "output";
+    els.toggleBtns.forEach((b) => b.classList.toggle("active", b.dataset.previewMode === "output"));
+    renderPreview();
   }
 
   function renderHistory() {
@@ -532,8 +721,24 @@ function apiFetch(url, options = {}) {
         pv.className = "btn-text";
         pv.type = "button";
         pv.textContent = "Preview";
-        pv.addEventListener("click", () => { state.previewMode = "output"; els.toggleBtns.forEach((b) => { b.classList.toggle("active", b.dataset.previewMode === "output"); }); renderPreview(); });
+        pv.addEventListener("click", () => selectJobPreview(job.id));
         actions.appendChild(pv);
+      }
+      if (ACTIVE_STATUSES.includes(job.status)) {
+        const cancel = document.createElement("button");
+        cancel.className = "btn-text";
+        cancel.type = "button";
+        cancel.textContent = "Cancel";
+        cancel.disabled = job.status === "cancel_requested";
+        cancel.addEventListener("click", () => cancelJob(job.id));
+        actions.appendChild(cancel);
+      } else if (job.status === "completed" || job.status === "failed" || job.status === "cancelled") {
+        const del = document.createElement("button");
+        del.className = "btn-text";
+        del.type = "button";
+        del.textContent = "Delete";
+        del.addEventListener("click", () => deleteJob(job.id));
+        actions.appendChild(del);
       }
       if (actions.children.length > 0) item.appendChild(actions);
       els.historyBody.appendChild(item);
@@ -550,26 +755,43 @@ function apiFetch(url, options = {}) {
     }
     if (job.status === "completed" && job.hasOutput) {
       els.jobBody.innerHTML = `<p class="results-empty">Ready</p><div class="result-actions"><button class="btn-primary" id="pvBtn" type="button">Preview result</button><button class="btn-secondary" id="dlBtn" type="button">Download</button></div>`;
-      document.getElementById("pvBtn")?.addEventListener("click", () => { state.previewMode = "output"; els.toggleBtns.forEach((b) => { b.classList.toggle("active", b.dataset.previewMode === "output"); }); renderPreview(); if (els.previewModal) { els.previewModal.classList.remove("hidden"); renderPreviewModal(); } });
+      document.getElementById("pvBtn")?.addEventListener("click", () => { selectJobPreview(job.id); if (els.previewModal) { els.previewModal.classList.remove("hidden"); renderPreviewModal(); } });
       document.getElementById("dlBtn")?.addEventListener("click", () => downloadJob(job.id));
     } else if (job.status === "failed") {
       els.jobBody.innerHTML = `<p class="results-empty">Failed</p><p class="results-empty">${escapeHtml(job.error || "")}</p>`;
-    } else if (job.status === "processing" || job.status === "queued" || job.status === "cancel_requested") {
-      els.jobBody.innerHTML = `<p class="results-empty">${job.status === "processing" ? "Processing" : job.status === "queued" ? "Queued" : "Cancelling"}</p><div class="progress-track"><div class="progress-fill ${job.status === "processing" ? "" : "indeterminate"}" style="width:${Math.max(5, Math.min(100, job.progress || 0))}%"></div></div>`;
+    } else if (ACTIVE_STATUSES.includes(job.status)) {
+      const label = job.status === "processing" ? "Processing" : job.status === "queued" ? "Queued" : "Cancelling";
+      els.jobBody.innerHTML = `<p class="results-empty">${label}</p><div class="progress-track"><div class="progress-fill ${job.status === "processing" ? "" : "indeterminate"}" style="width:${Math.max(5, Math.min(100, job.progress || 0))}%"></div></div><div class="result-actions"><button class="btn-secondary" id="cancelJobBtn" type="button">Cancel</button></div>`;
+      document.getElementById("cancelJobBtn")?.addEventListener("click", () => cancelJob(job.id));
     } else {
       els.jobBody.innerHTML = '<p class="results-empty">Process your edits to see the result here.</p>';
     }
+  }
+
+  function filenameFromDisposition(disposition, fallback) {
+    if (!disposition) return fallback;
+    const utf8 = disposition.match(/filename\*=UTF-8''([^;]+)/i);
+    if (utf8) {
+      try { return decodeURIComponent(utf8[1]); } catch (e) { return fallback; }
+    }
+    const plain = disposition.match(/filename="?([^";]+)"?/i);
+    if (plain) return plain[1];
+    return fallback;
   }
 
   async function downloadJob(id) {
     try {
       const res = await apiFetch(`/jobs/${encodeURIComponent(id)}/download`);
       if (!res.ok) throw new Error("failed");
+      const job = state.history.find((j) => j.id === id);
+      const fallbackExt = job && job.outputType === "audio" ? ".mp3" : ".mp4";
+      const fallback = `motion-${id.slice(0, 8)}${fallbackExt}`;
+      const filename = filenameFromDisposition(res.headers.get("Content-Disposition"), fallback);
       const blob = await res.blob();
       const url = URL.createObjectURL(blob);
       const a = document.createElement("a");
       a.href = url;
-      a.download = `motion-${id.slice(0, 8)}.mp4`;
+      a.download = filename;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -600,11 +822,31 @@ function apiFetch(url, options = {}) {
           updateProcessState();
           return;
         }
+        state.selectedJobId = null;
         toast("Processing started", "success");
-        setTimeout(() => loadHistory(video.id), 500);
+        await loadHistory(video.id);
+        startPolling();
       } catch (e) {
         toast("Failed to process", "error");
         updateProcessState();
+      }
+    });
+  }
+
+  if (els.verifyResendBtn) {
+    els.verifyResendBtn.addEventListener("click", async () => {
+      if (state.verifying) return;
+      state.verifying = true;
+      els.verifyResendBtn.disabled = true;
+      try {
+        const res = await apiFetch("/api/auth/verify/resend", { method: "POST" });
+        const data = await res.json().catch(() => ({}));
+        toast(res.ok ? (data.message || "Verification email sent") : (data.error || "Could not send verification email"), res.ok ? "success" : "error");
+      } catch (e) {
+        toast("Could not send verification email", "error");
+      } finally {
+        state.verifying = false;
+        els.verifyResendBtn.disabled = false;
       }
     });
   }
@@ -618,8 +860,19 @@ function apiFetch(url, options = {}) {
     });
   }
 
+  window.addEventListener("beforeunload", stopPolling);
+
+  if (els.deleteVideoBtn) els.deleteVideoBtn.addEventListener("click", deleteSelectedVideo);
+  if (els.openEditorWithVideoBtn) {
+    els.openEditorWithVideoBtn.addEventListener("click", () => {
+      if (!state.selectedId) return;
+      window.location.href = "/editor.html?video=" + encodeURIComponent(state.selectedId);
+    });
+  }
+
   initTheme();
   loadUser();
+  loadConfig();
   checkBackend();
   renderTools();
   renderEdits();

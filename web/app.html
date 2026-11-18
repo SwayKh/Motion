@@ -63,6 +63,7 @@
           <span class="theme-label">Theme</span>
         </button>
         <span id="userInfo" class="user-info"></span>
+        <a class="btn-text" href="/editor.html">Editor</a>
         <a class="btn-text" href="/account.html">Account</a>
         <button class="btn-text" id="logoutBtnTop" type="button">Logout</button>
         <div class="backend-dot" id="backendStatus" data-state="checking" title="Backend status">
@@ -72,6 +73,10 @@
     </header>
 
     <main class="main">
+      <div class="verify-banner hidden" id="verifyBanner" role="status">
+        <span>Verify your email address to unlock uploading and processing.</span>
+        <button class="btn-text" id="verifyResendBtn" type="button">Resend email</button>
+      </div>
       <section class="workspace" aria-label="Video workspace">
         <div class="workspace-grid">
           <div class="workspace-main">
@@ -112,6 +117,21 @@
               <div class="process-section">
                 <button class="btn-cta" id="processBtn" type="button" disabled>Process video</button>
                 <p class="process-hint" id="processHint">Add at least one edit to process.</p>
+              </div>
+            </section>
+
+            <section class="editor-section" id="editorCallout" aria-labelledby="editorHeading">
+              <div class="section-header-row">
+                <div>
+                  <h2 id="editorHeading">Multitrack editor</h2>
+                  <p class="section-sub">Trim, split, join and layer clips on a real timeline with a live preview.</p>
+                </div>
+              </div>
+              <div class="editor-actions">
+                <a class="btn-primary" id="openEditorBtn" href="/editor.html">Open editor</a>
+                <button class="btn-text" id="openEditorWithVideoBtn" type="button">Open with selected video</button>
+                <span class="spacer"></span>
+                <button class="btn-danger" id="deleteVideoBtn" type="button" disabled>Delete this video</button>
               </div>
             </section>
           </div>
