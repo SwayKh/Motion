@@ -39,17 +39,19 @@ All paths are relative to the working directory. If you build elsewhere, either 
 
 ## Configuration
 
-There are no environment variables, flags, or config files. Hardcoded values and their locations are documented in the root README's Configuration section. The important ones for local development are:
+Configuration is via environment variables loaded by `internal/config` (see `.env.example` and the root README's Configuration section). The important ones for local development are:
 
-- HTTP port `:8080` in `main.go`
-- database `data/app.db` in `main.go`
-- static directory `./web` in `main.go`
-- three workers in `main.go`
-- 150 MiB upload limit in `internal/api/handlers.go` and `internal/service/process.go`
-- 300-second/1920×1080 limits in `internal/service/process.go`
-- cleanup interval and retention in `internal/job/cleanup.go`
+- HTTP port via `PORT` (default `:8080`)
+- database `<MOTION_DATA_DIR>/app.db` (`MOTION_DATA_DIR` default `data`)
+- storage dirs `MOTION_UPLOAD_DIR`, `MOTION_OUTPUT_DIR`, `MOTION_TEMP_DIR`, `MOTION_PREVIEW_DIR` (cached thumbnail filmstrips + waveform peaks)
+- worker count via `MAX_GLOBAL_CONCURRENT_JOBS` (default 3)
+- upload/duration/resolution limits via `MAX_UPLOAD_BYTES`, `MAX_DURATION_SECONDS`, `MAX_WIDTH`, `MAX_HEIGHT`
+- quotas via `MAX_*` variables
+- cleanup via `RETENTION` and `CLEANUP_INTERVAL`
+- optional encryption via `MOTION_ENCRYPTION_KEY`
+- email verification via `REQUIRE_EMAIL_VERIFICATION`; in development, `DEV_EMAIL_OUTBOX=true` (the default outside production) writes outgoing mail to `<MOTION_DATA_DIR>/outbox.log`
 
-Changing a value requires editing the source and restarting/rebuilding. Do not assume an environment override exists.
+Unset variables fall back to the defaults shown in `.env.example`. To override locally, export the variable or copy `.env.example` to `.env` and edit it.
 
 ## Running tests
 
@@ -68,15 +70,18 @@ go test ./internal/api -v
 Run specific suites:
 
 ```bash
-go test ./internal/api -run TestProcessVideoEndToEnd -v
-go test ./internal/api -run TestProcessingOperationsRespectAudioAvailability -v
-go test ./internal/api -run TestUploadInternalFailuresReturnServerErrors -v
-go test ./internal/api -run TestUploadValidInvalidAndServeOriginal -v
-go test ./internal/api -run TestProcessVideoWithoutAudioFailsGracefully -v
+go test ./internal/api -v
 go test ./internal/db -v
 go test ./internal/job -run TestCleanup -v
 go test ./internal/service -v
 go test ./internal/validation -v
+go test ./internal/storage -v
+go test ./internal/quota -v
+go test ./internal/mediacrypt -v
+go test ./internal/media -v
+go test ./internal/preview -v
+go test ./internal/timeline -v
+go test ./internal/rate -v
 ```
 
 Static checks:
@@ -84,7 +89,7 @@ Static checks:
 ```bash
 go vet ./...
 gofmt -l $(git ls-files '*.go')
-node --check web/app.js
+for f in web/*.js; do node --check "$f"; done
 ```
 
 The `gofmt` list should be empty when formatting is clean. There is no configured lint task, Makefile, or CI workflow in the repository, and there is no JavaScript test harness. Frontend changes are syntax-checked with Node and verified manually in a browser; backend behavior is covered by Go tests.
@@ -106,6 +111,9 @@ The API integration helper `requireVideoTools` skips tests when `ffmpeg` or `ffp
 - volume factor boundaries at validation and service layers
 - recovery of interrupted jobs
 - legacy job backfill
+- editing operations: `slice`, `remove_section`, `to_audio`, `add_audio`, `concat` (including a clip without audio), and `compose` (picture-in-picture + text overlays with pixel assertions, and a multi-clip join with audio), plus an encrypted upload/process/serve round trip
+- API feature tests: video and job deletion, edit-project CRUD, timeline-project CRUD/render, preview-asset endpoints, and the email-verification flow
+- timeline model tests: structure/asset validation, time math, and simple-vs-compose render-plan translation
 
 ### Recorded result
 
@@ -122,14 +130,28 @@ The repository declares Go 1.26.2 in `go.mod`; the local test environment used a
 
 ## Manual API smoke test
 
-Start the server from the repository root in one terminal, then in another:
+Start the server from the repository root in one terminal. The API requires authentication, so the smoke test uses a cookie jar and the CSRF token. In another terminal:
 
 ```bash
-# Health
-curl -s http://localhost:8080/health
+JAR=$(mktemp)
+BASE=http://localhost:8080
+
+# Health (public)
+curl -s "$BASE/health"
+
+# Establish a CSRF cookie
+curl -s -c "$JAR" -b "$JAR" "$BASE/api/auth/csrf"
+
+# Register (sets the session cookie)
+curl -s -c "$JAR" -b "$JAR" -X POST "$BASE/api/auth/register" \
+  -H "Content-Type: application/json" \
+  -d '{"email":"dev@example.com","password":"password123","passwordConfirm":"password123"}'
+
+# Read the CSRF token from the cookie jar for state-changing requests
+CSRF=$(awk '$6=="motion_csrf"{print $7}' "$JAR")
 
 # Upload (replace sample.mp4 with a real local file)
-curl -sS -F "video=@sample.mp4" http://localhost:8080/upload
+curl -s -c "$JAR" -b "$JAR" -H "X-CSRF-Token: $CSRF" -F "video=@sample.mp4" "$BASE/upload"
 ```
 
 Copy the returned video `id`, then:
@@ -138,13 +160,14 @@ Copy the returned video `id`, then:
 VIDEO_ID=<returned-id>
 
 # List videos
-curl -s http://localhost:8080/videos
+curl -s -c "$JAR" -b "$JAR" "$BASE/videos"
 
 # Queue a simple pipeline
-curl -sS -X POST \
+curl -s -c "$JAR" -b "$JAR" -X POST \
   -H "Content-Type: application/json" \
+  -H "X-CSRF-Token: $CSRF" \
   -d '{"operations":[{"type":"trim","start":"00:00:00","end":"00:00:02"},{"type":"speed","factor":1.5}]}' \
-  "http://localhost:8080/videos/$VIDEO_ID/process"
+  "$BASE/videos/$VIDEO_ID/process"
 ```
 
 Copy the returned job `id`, then:
@@ -153,22 +176,41 @@ Copy the returned job `id`, then:
 JOB_ID=<returned-id>
 
 # Poll the job
-curl -s "http://localhost:8080/jobs/$JOB_ID"
+curl -s -c "$JAR" -b "$JAR" "$BASE/jobs/$JOB_ID"
 
 # List this video's jobs
-curl -s "http://localhost:8080/jobs?videoId=$VIDEO_ID"
+curl -s -c "$JAR" -b "$JAR" "$BASE/jobs?videoId=$VIDEO_ID"
 
 # Check output headers without downloading the body
-curl -I "http://localhost:8080/jobs/$JOB_ID/output"
+curl -s -c "$JAR" -b "$JAR" -I "$BASE/jobs/$JOB_ID/output"
 
 # Download the output
-curl -L -o edited.mp4 "http://localhost:8080/jobs/$JOB_ID/download"
+curl -s -c "$JAR" -b "$JAR" -L -o edited.mp4 "$BASE/jobs/$JOB_ID/download"
 ```
 
 Cancellation works while a job is `queued` or `processing`:
 
 ```bash
-curl -sS -X POST "http://localhost:8080/jobs/$JOB_ID/cancel"
+curl -s -c "$JAR" -b "$JAR" -X POST -H "X-CSRF-Token: $CSRF" "$BASE/jobs/$JOB_ID/cancel"
+```
+
+When SMTP is not configured and `DEV_EMAIL_OUTBOX=true`, verification and reset links are written to `data/outbox.log` for local testing.
+
+The multitrack editor's own endpoints can be exercised the same way (all require the CSRF header shown above):
+
+```bash
+# Preview assets for a video
+curl -s -c "$JAR" -b "$JAR" "$BASE/api/videos/$VIDEO_ID/thumbnails"
+curl -s -c "$JAR" -b "$JAR" -o sprite.jpg "$BASE/api/videos/$VIDEO_ID/thumbnails/sprite"
+curl -s -c "$JAR" -b "$JAR" "$BASE/api/videos/$VIDEO_ID/waveform"
+
+# Create a timeline, then render it
+curl -s -c "$JAR" -b "$JAR" -X POST -H "Content-Type: application/json" -H "X-CSRF-Token: $CSRF" \
+  -d '{"name":"Smoke","schemaVersion":1,"tracks":[{"id":"t1","type":"video","order":0,"visible":true,"clips":[{"id":"c1","kind":"video","assetId":"'"$VIDEO_ID"'","sourceIn":0,"sourceOut":2,"timelineStart":0}]}]}' \
+  "$BASE/api/timeline-projects"
+
+curl -s -c "$JAR" -b "$JAR" -X POST -H "Content-Type: application/json" -H "X-CSRF-Token: $CSRF" \
+  -d '{"projectId":"<timeline-id>"}' "$BASE/api/timeline/render"
 ```
 
 The complete route and payload reference is in [API.md](API.md).
@@ -280,7 +322,7 @@ sqlite3 data/app.db "SELECT id, status, output_path FROM jobs ORDER BY created_a
 
 ### Port conflict
 
-The port is hardcoded to `:8080`; there is no flag or environment variable to change it.
+The port comes from `PORT` (default `:8080`); set `PORT=9090` (or any free port) to change it. The server binds all interfaces, not just localhost.
 
 Identify the listener:
 
@@ -290,7 +332,7 @@ ss -ltnp | grep 8080
 lsof -i :8080
 ```
 
-Stop the other process, or edit `Addr` in `main.go` and rebuild. The server binds all interfaces, not just localhost.
+Stop the other process, or start Motion on a different port with the `PORT` environment variable.
 
 ### Frontend/API integration issues
 

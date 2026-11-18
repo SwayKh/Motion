@@ -2,82 +2,93 @@
 
 This document describes the current implementation in the repository. It is intentionally more detailed than the root README.
 
+> **Note:** the sections below focus on the original processing lifecycle, which is unchanged. Newer subsystems (storage/encryption, quotas, email verification, trusted-proxy rate limiting, and the additional editing operations) are summarized in [High-level components](#high-level-components) and the root [README](../README.md).
+
 ## High-level components
 
 | Component | Package/File | Responsibility |
 | --- | --- | --- |
-| Entry point | `main.go` | Create runtime directories, open the database, build stores, start workers, recover interrupted jobs, start the cleaner, serve HTTP, shut down |
-| HTTP router | `internal/api/router.go` | Register method/path routes, serve static frontend, wrap everything in CORS |
-| Handlers | `internal/api/handlers.go` | Upload, video/job reads, processing requests, cancellation, file serving |
+| Entry point | `main.go` | Load config, build storage, run media-migration CLI, create directories, open the database, start workers, recover interrupted jobs, start cleaners, serve HTTP, shut down |
+| Configuration | `internal/config` | Environment-driven settings, defaults, and validation |
+| Storage | `internal/storage` | Owns upload/output/temp directories and the optional encryption facade |
+| Encryption | `internal/mediacrypt` | AES-256-GCM chunked streaming and per-file key wrapping |
+| Quotas | `internal/quota` | Active-upload reservations, stored-file/byte checks, and a free-disk guard |
+| HTTP router | `internal/api/router.go` | Register method/path routes, wire middleware, serve static frontend |
+| Handlers | `internal/api/handlers.go`, `editproject_handlers.go`, `verification_handlers.go`, `auth_handlers.go` | Upload, video/job reads, processing, cancellation, deletion, edit projects, auth, verification, file serving |
+| Middleware | `internal/api/{middleware,auth_middleware,csrf}.go` | CORS, security headers, session auth, email-verification gate, CSRF |
 | Response mapping | `internal/api/response.go` | Convert database models to path-free public JSON; clamp progress |
-| Middleware | `internal/api/middleware.go` | Permissive CORS and `OPTIONS` handling |
-| Upload service | `internal/service/process.go` | Validate extension/size, save upload, probe metadata, enforce duration/resolution/stream rules, persist video |
+| Upload service | `internal/service/process.go` | Validate extension/size, save upload (encrypting if enabled), probe metadata, enforce limits, persist video |
 | Processing service | `internal/service/process.go` | Build the FFmpeg pipeline, choose output type, run to a temporary file, verify/rename output |
 | FFmpeg builder | `internal/ffmpeg/ffmpeg.go` | Compose filter streams, codec copy decisions, output context, progress wiring |
 | FFprobe wrapper | `internal/ffmpeg/ffprobe.go` | Call `ffprobe` through `ffmpeg-go` |
 | Progress parser | `internal/ffmpeg/progress.go` | Parse `out_time_ms=` lines from FFmpeg stdout |
 | Metadata parser | `internal/media/metadata.go` | Extract duration, dimensions, codecs, frame rate, audio presence, format from FFprobe JSON |
-| Validation | `internal/validation/validate.go` | Operation count/type/parameter/order rules |
-| Models | `internal/models/video.go` | Video/Job structs, operation request shape, status constants |
+| Validation | `internal/validation/validate.go` | Operation count/type/parameter/order rules; referenced-video ownership inputs |
+| Models | `internal/models/video.go` | Video/Job/EditProject structs, operation request shape, status constants |
 | Database setup | `internal/db/db.go` | SQLite pragmas, migration table, versioned migrations, legacy backfill |
-| Video persistence | `internal/db/video.go` | Video CRUD, status/progress updates, expiration query |
-| Job persistence | `internal/db/job.go` | Job creation, claiming, progress, cancellation, terminal transitions, listing |
+| Video persistence | `internal/db/video.go` | Video CRUD, status/progress updates, encryption state, expiration query |
+| Job persistence | `internal/db/job.go` | Job creation (quota-limited), claiming, progress, cancellation, terminal transitions, listing |
+| Auth persistence | `internal/db/{user,session,reset,verification}.go` | Users, sessions, reset tokens, verification tokens |
+| Edit projects | `internal/db/editproject.go` | Reusable edit-project CRUD |
 | Job manager | `internal/job/queue.go` | Worker lifecycle, wake notifications, per-job cancellation map, artifact removal |
-| Worker loop | `internal/job/worker.go` | Claim/run jobs, recover interrupted work, resolve cancellation/shutdown/error races |
-| Cleaner | `internal/job/cleanup.go` | Hourly deletion of old terminal videos, their jobs, and files |
+| Worker loop | `internal/job/worker.go` | Claim/run jobs, recover interrupted work, resolve cancellation/shutdown/error races, source resolver |
+| Cleaner | `internal/job/cleanup.go` | Periodic deletion of old terminal videos, their jobs, and files |
+| Rate limiting | `internal/rate` | In-memory limiters and trusted-proxy client IP resolution |
+| Email | `internal/email` | SMTP sender and development outbox |
 | Logger | `internal/logger/logger.go` | Informational stdout logger and error stderr logger |
-| Frontend | `web/` | Static HTML/CSS/JS dashboard; polls the API |
+| Frontend | `web/` | Static HTML/CSS/JS dashboard and advanced editor; polls the API |
 
 ## Startup sequence
 
 1. `logger.Init()` initializes stdout/stderr loggers.
-2. `ensureDirectories()` creates `uploads/`, `outputs/`, and `data/` with mode `0755`.
-3. `db.Open("data/app.db")` opens SQLite, sets WAL journaling, a 5-second busy timeout, foreign keys on, and a single database connection.
-4. Migrations are applied: videos table, then jobs table and legacy backfill.
-5. `VideoStore` and `JobStore` are constructed.
-6. `job.NewManager(jobStore, 3)` creates a manager with three workers.
-7. `manager.Recover()` repairs jobs left in `processing` or `cancel_requested` from a previous process.
-8. A signal-aware context listens for `SIGINT` and `SIGTERM`.
-9. `manager.Start(ctx)` launches the worker goroutines.
-10. `job.StartCleaner(videoStore)` starts the hourly cleanup goroutine.
-11. `http.Server` listens on `:8080`, serves `./web`, and uses a 10-second header timeout.
+2. `config.Load()` reads and validates environment configuration.
+3. `storage.New(cfg)` builds the storage manager (and validates the encryption key when set). `motion encrypt-media`/`decrypt-media` run here and exit.
+4. `ensureDirectories()` creates the data directory and storage directories (upload/output/temp).
+5. `db.Open("<data>/app.db")` opens SQLite, sets WAL journaling, a 5-second busy timeout, foreign keys on, and a single database connection.
+6. Migrations are applied.
+7. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs)` creates a manager with the configured worker count.
+8. `sweepTempFiles()` removes stale scratch files, then `manager.Recover()` repairs jobs left `processing` or `cancel_requested`.
+9. A signal-aware context listens for `SIGINT` and `SIGTERM`.
+10. `manager.Start(ctx)` launches workers; the cleanup and token-sweeper goroutines start.
+11. `http.Server` listens on `:<PORT>` (default 8080), serves `./web`, and uses a 10-second header timeout.
 12. On signal or server failure, HTTP shutdown is given 15 seconds, then `manager.Stop()` cancels workers and waits for them.
 
 The cleaner is not tied to the shutdown context. The process exits after `main` returns, so this is not a long-running leak in normal operation.
 
 ## Upload flow
 
-1. `POST /upload` wraps the body in `http.MaxBytesReader` at 150 MiB and calls `ParseMultipartForm` with 32 MiB in-memory storage.
-2. The handler requires the form field `video`.
+1. `POST /upload` wraps the body in `http.MaxBytesReader` at `MAX_UPLOAD_BYTES` and calls `ParseMultipartForm` with 32 MiB in-memory storage.
+2. The handler requires the form field `video` and reserves a per-user active-upload slot, rejecting with `429` when the quota is exceeded.
 3. `VideoService.Upload`:
    - Takes `filepath.Base` of the client filename.
    - Requires an extension and checks it against the allowlist.
-   - Rejects `FileHeader.Size > 150 MiB`.
-   - Generates a UUID and writes to `uploads/<uuid><lowercase-ext>`.
+   - Rejects files over `MAX_UPLOAD_BYTES`.
+   - Generates a UUID and writes to a temp file, then `storage.StoreUpload` moves it to `uploads/<uuid><lowercase-ext>`, encrypting it when `MOTION_ENCRYPTION_KEY` is set.
    - Runs FFprobe and parses the JSON metadata.
-   - Rejects duration > 300 seconds, width > 1920, or height > 1080.
+   - Rejects duration > `MAX_DURATION_SECONDS`, width > `MAX_WIDTH`, or height > `MAX_HEIGHT`.
    - Requires a video stream (`meta.Width != 0`).
-   - Inserts a `videos` row with status `uploaded`, progress 0, original path/name, bytes written, duration, width, and height.
+   - Inserts a `videos` row with status `uploaded`, progress 0, original path/name, bytes written, duration, width, height, and encryption state.
    - Removes the stored file if probing, validation, or persistence fails.
-   - Classifies failures as client (`400`) or internal (`500`). Corrupt/unsupported media, oversized files, and missing video streams are client errors. File-write failures, an FFprobe executable that cannot start, malformed probe output, and database failures are internal errors with generic HTTP messages.
-4. The handler returns `201` with the path-free video response.
+   - Classifies failures as client (`400`), quota (`429`), or internal (`500`).
+4. The handler releases the upload slot and returns `201` with the path-free video response.
 
 The upload is not transcoded. The stored original keeps its extension and original bytes.
 
 ## Processing request flow
 
-1. `POST /videos/{id}/process` loads the video row.
+1. `POST /videos/{id}/process` loads the video row (scoped to the authenticated user).
 2. It verifies the original file still exists; otherwise it returns `409`.
 3. It decodes a `ProcessRequest` from a body limited to 1 MiB.
 4. `ValidateProcessRequest` enforces operation count, types, parameters, and ordering.
-5. The request is marshaled to JSON and passed to `JobStore.CreateQueued`.
-6. `CreateQueued` runs in a transaction:
+5. Any video referenced by an operation (`audioSourceId`, clip `videoId`) is checked for same-user ownership; otherwise the request is rejected.
+6. The request is marshaled to JSON and passed to `JobStore.CreateQueuedLimited`, which enforces the per-user concurrent-job quota.
+7. `CreateQueued` runs in a transaction:
    - Reads `original_path` and `original_name` from the video (snapshot into the job).
    - Counts active jobs for the video and rejects with `ErrActiveJob` if any exist.
    - Inserts a job with a new UUID, status `queued`, progress 0, and `created_at` from SQLite.
    - Updates the video to `queued`, stores operations, resets progress/error, and clears the latest `output_path`.
    - The partial unique index `idx_jobs_one_active_per_video` is a second guard against concurrent creation.
-7. The handler calls `manager.Notify()` and returns `202` with the job.
+8. The handler calls `manager.Notify()` and returns `202` with the job. Exceeding the per-user job quota returns `429`.
 
 ## Worker claim and execution
 
@@ -106,12 +117,15 @@ Because SQLite is configured with a single connection, workers serialize their d
 2. It checks the context and source file existence.
 3. It probes the source once and parses its metadata. `to_audio` fails early when the source has no audio. `volume` also requires audio. Other operations proceed without an audio stream.
 4. It creates an FFmpeg `Processor` with audio mapping enabled only when the source has audio, then applies operations in request order:
-   - `trim` — `trim`/`atrim` and timestamp resets.
+   - `trim` / `slice` — `trim`/`atrim` and timestamp resets.
+   - `remove_section` — `select`/`aselect` (negated `between`) and timestamp resets.
    - `speed` — `setpts` on video and `atempo` on audio, with `fps_mode=passthrough`.
    - `volume` — validates a finite factor greater than zero, requires audio, then applies the `volume` filter.
    - `flip` — `vflip` or `hflip` on video only.
+   - `add_audio` / `replace_audio` — adds the referenced owned video as a secondary input, trims/offsets it, and mixes (`amix`) or replaces the audio.
    - `to_audio` — drops video, forces MP3 (`libmp3lame`, `q:a=2`).
    - Unknown types are only logged here; validation should prevent them.
+   - `concat` is handled separately (it must be the only operation): each clip is normalized to MPEG-TS (`scale`/`pad`/`setsar`/`fps`, with silent audio when absent) and joined with the concat demuxer, then remuxed.
 5. If no operation was applied, it fails.
 6. It creates `outputs/`, removes any existing temp/final file for the job, and runs FFmpeg to `outputs/.<job-id>.part.<ext>`.
 7. FFmpeg is started with `-progress pipe:1` and `-nostats`. The source duration is probed first; if available, a goroutine parses progress lines. If not, stdout is drained to avoid blocking the process.
@@ -224,9 +238,9 @@ Queued jobs are left alone and are claimed normally. Recovery does not reconcile
 
 ## Cleanup
 
-`StartCleaner` creates a one-hour ticker with no shutdown context. On each tick:
+`StartCleaner` creates a `CLEANUP_INTERVAL` ticker (default one hour) with no shutdown context. On each tick:
 
-1. Compute `now - 24h`.
+1. Compute `now - RETENTION` (default 24h).
 2. Query eligible videos: status `completed`, `failed`, or `cancelled`, `videos.created_at < cutoff`, and no associated job that is non-terminal, created at/after the cutoff, or finished at/after the cutoff.
 3. For each candidate, call `VideoStore.DeleteExpiredVideo`:
    - Begin a transaction and reload the video row.
@@ -300,6 +314,81 @@ WHERE status IN ('queued', 'processing', 'cancel_requested');
 
 Migration 2 also backfills jobs from legacy videos in `queued`, `processing`, `cancel_requested`, `cancelled`, `completed`, or `failed` states that have no job row. Backfilled IDs are prefixed with `legacy-` (for example `legacy-<video-id>`), and timestamps are derived from the video creation time. An uploaded video is not backfilled.
 
+### Migration 3 — auth tables
+
+Creates `users` (id, email, password_hash, email_verified, timestamps), `sessions` (hashed token, user, idle/absolute expiry), and `password_reset_tokens` (hashed token, user, expiry, used_at).
+
+### Migration 4 — ownership
+
+Adds `videos.user_id` and `jobs.user_id` so resources can be scoped to an account.
+
+### Migration 5 — storage & verification
+
+Adds encryption columns (`videos.encrypted`, `videos.enc_key`, `videos.output_encrypted`, `videos.output_enc_key`, `jobs.encrypted`, `jobs.enc_key`), creates `email_verification_tokens`, and grandfathers existing accounts as verified.
+
+### Migration 6 — edit projects
+
+Creates `edit_projects` (id, user_id, video_id, name, request JSON, timestamps) with foreign keys to `users` and `videos`.
+
+### Migration 7 — timeline projects
+
+Creates `timeline_projects` (id, user_id, name, project JSON, `revision`, timestamps) with a foreign key to `users`. The `revision` column backs optimistic concurrency: an update only applies when the caller's revision still matches, and otherwise returns a conflict. The legacy `edit_projects` table is left untouched.
+
+## Timeline model and rendering
+
+The `internal/timeline` package owns the multitrack model and is deliberately
+independent of FFmpeg so it can be unit tested without media:
+
+- `model.go` — `Project`, `Track`, `Clip`, `RenderSettings`, `Asset`/`AssetResolver`; custom JSON unmarshalling applies defaults (visible/unmuted tracks, volume/opacity/scale of 1).
+- `time.go` — duration, source↔timeline conversion, clip lookup and ordering.
+- `validate.go` — `ValidateStructure` (no asset access, used when saving) and `Validate` (structure plus asset existence/ownership, used before rendering).
+- `render.go` — `BuildRenderPlan` translates a validated timeline into a `models.ProcessRequest`.
+
+The renderer picks one of two shapes:
+
+- **Simple path** — one visible video track whose clips start at the origin and
+  are contiguous: one clip becomes a `slice`, several become a `concat`, and
+  audio clips become `add_audio` operations with offset and trim. This keeps the
+  proven single-source pipeline and avoids needless re-encoding.
+- **Compose path** — several video tracks (picture-in-picture), text overlays,
+  timeline gaps, or a multi-clip join that also carries audio: the plan is a
+  single `compose` operation (`models.ComposePlan`) listing the ordered visual
+  layers and the audio mix. `service.processCompose` turns it into one FFmpeg
+  `filter_complex` graph: a black canvas of the exact output length, each layer
+  trimmed/shifted/scaled and composited with `overlay` (or `drawtext` for text),
+  and the audio segments delayed with `adelay` and summed with `amix`.
+
+The render handler queues an ordinary job through `CreateQueuedLimited`, so
+progress, cancellation and history reuse the existing machinery unchanged. A
+timeline that has no video clip starting at the origin returns an explicit `422`
+instead of producing wrong output.
+
+The dedicated editor page (`web/editor.html` + `web/timeline.js` +
+`web/timeline.css` + `web/editor-page.js`) is vanilla JavaScript and reuses the
+existing `apiFetch`, theme bootstrap and `auth-guard.js`. Its preview is an
+explicit approximation built from the source video plus DOM overlays; the
+rendered output is authoritative.
+
+## Preview assets
+
+`internal/media` generates derived media and `internal/preview` caches it under
+`MOTION_PREVIEW_DIR` (default `<DataDir>/previews`):
+
+- `media/thumbnails.go` builds a single-row JPEG filmstrip with FFmpeg `tile`
+  (`count = clamp(round(duration), 12, 48)`, tile height 72).
+- `media/waveform.go` decodes to raw mono `s16le` at 8 kHz and reduces it to
+  normalised peak buckets in Go; a source with no audio stream is reported via
+  `ErrNoAudio` and cached as a negative result.
+- `preview/preview.go` keys cache files by video id and parameters
+  (`strip_<id>_<count>_<h>.jpg`, `wave_<id>_<buckets>.json`), guards each key with
+  a per-key lock so concurrent requests do not duplicate work, and removes a
+  video's files when it is deleted.
+
+The editor positions filmstrip frames purely with CSS
+(`background-size`/`background-position-x`/`background-repeat`) and draws each
+waveform once into a canvas → data URL, so the timeline stays smooth at any zoom
+without regenerating media per page load.
+
 ## File layout
 
 ```text
@@ -308,27 +397,30 @@ outputs/<job-id>.mp4                   # completed video output
 outputs/<job-id>.mp3                   # completed audio output
 outputs/.<job-id>.part.mp4             # temporary video output
 outputs/.<job-id>.part.mp3             # temporary audio output
+data/tmp/...                           # scratch (probing copies, concat working files)
+data/previews/...                      # cached thumbnail filmstrips + waveform peaks
 data/app.db                            # SQLite database
 data/app.db-wal / data/app.db-shm      # SQLite WAL sidecars when active
+data/outbox.log                        # development email outbox (when enabled)
 ```
 
-The temp and final paths are in the same `outputs/` directory, so `os.Rename` is normally atomic. The service removes any pre-existing temp/final file for the job before starting.
+When `MOTION_ENCRYPTION_KEY` is set, `uploads/` and `outputs/` files are ciphertext (`MOTION_ENCRYPTION_KEY`-wrapped per-file keys are stored in the database). The temp and final output paths are in the same `outputs/` directory, so `os.Rename` is normally atomic; the service removes any pre-existing temp/final file for the job before starting.
 
 All paths are relative to the process working directory. Starting the server from a different directory changes where `web/`, `uploads/`, `outputs/`, and `data/` resolve.
 
 ## Known limitations and race conditions
 
-- No authentication, authorization, rate limiting, quotas, or per-IP limits.
-- CORS is fully permissive.
-- The server binds all interfaces and there is no TLS.
-- Extension and header-size checks happen before saving, while duration, resolution, and stream checks happen after upload and probing. There is no pre-upload reservation or streaming quota system beyond the HTTP body limit.
+- Authentication, per-user ownership, CSRF, rate limiting, quotas, and an optional email-verification gate are implemented. Rate limiting is in-memory per process, so it does not coordinate across replicas.
+- CORS is restricted to `TRUSTED_ORIGINS`.
+- The server binds all interfaces and there is no in-app TLS; use a reverse proxy.
+- Extension and body-size checks happen before saving, while duration, resolution, and stream checks happen after upload and probing. Uploads reserve a per-user active-upload slot and enforce stored-file/byte and free-disk quotas.
 - FFmpeg runs unsandboxed with no CPU, memory, or wall-clock limit.
+- Encryption at rest is opt-in and covers media files, not the SQLite database.
 - Progress is approximate for trim/speed pipelines.
 - Progress writes can be frequent (one transaction per FFmpeg progress line).
 - Completion/cancellation races are handled atomically in the database, but a cancellation request that arrives just after completion returns a conflict and does not undo the output.
 - Graceful shutdown can discard work that finishes during shutdown and requeue it.
 - Cleanup deletes job history and every job output along with the video; there is no independent job retention.
 - Filesystem deletion after the cleanup transaction is best effort. A file-permission or I/O failure can leave orphaned files in `uploads/` or `outputs/`; it does not leave a database row for the deleted video.
-- Several `VideoStore` methods (`Queue`, `QueueIfUploaded`, `ResetToUploaded`, `ListQueued`, `ListProcessing`) are currently unused by the active request/worker path.
-- Video-only files can use `trim`, `speed`, and `flip`; `volume` and `to_audio` fail with explicit missing-audio errors.
+- Video-only files can use `trim`, `slice`, `remove_section`, `speed`, `flip`, and `concat`; `volume`, `to_audio`, `add_audio`, and `replace_audio` fail with explicit missing-audio errors.
 - Audio-only files are recognized by the metadata parser but rejected by upload because upload requires a video stream. The frontend contains audio-only preview branches that are unreachable through normal uploads.
