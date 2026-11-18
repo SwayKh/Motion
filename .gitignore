@@ -67,3 +67,12 @@ VideoProject
 # Backups
 *.bak
 web/*.bak
+
+# Local AI-session notes and reports (kept in the working tree, not published)
+/SESSION_REPORTS/
+/FINAL_REPORT.md
+/IMPLEMENTATION_PLAN.md
+/IMPLEMENTATION_PROGRESS.md
+/MOTION_HANDOFF.md
+/TODO.txt
+/docs/audit-report.md
