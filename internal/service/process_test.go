@@ -9,8 +9,13 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
 )
+
+func init() {
+	logger.Init()
+}
 
 func generateVolumeTestSource(t *testing.T) string {
 	t.Helper()
@@ -59,12 +64,17 @@ func TestProcessJobRejectsInvalidVolumeFactors(t *testing.T) {
 		factor := factor
 		t.Run(strconv.FormatFloat(factor, 'g', -1, 64), func(t *testing.T) {
 			job := &models.Job{ID: "volume-test", SourcePath: sourcePath}
+			video := &models.Video{ID: "volume-test", OriginalPath: sourcePath}
 			request := models.ProcessRequest{Operations: []models.Operation{{
 				Type:   "volume",
 				Factor: factor,
 			}}}
 
-			_, err := ProcessJob(context.Background(), job, request, nil)
+			_, err := ProcessJob(context.Background(), ProcessInput{
+				Job:     job,
+				Video:   video,
+				Request: request,
+			})
 			if err == nil {
 				t.Fatalf("ProcessJob accepted volume factor %v", factor)
 			}
