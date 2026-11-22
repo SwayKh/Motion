@@ -209,6 +209,9 @@ func ensureDirectories(cfg *config.Config, st *storage.Manager) error {
 		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
 			return err
 		}
+		if err := os.Chmod(cfg.DataDir, 0o700); err != nil {
+			return err
+		}
 	}
 	return st.EnsureDirs()
 }
