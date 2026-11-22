@@ -681,7 +681,7 @@ Run behind a reverse proxy and terminate TLS. Set `SECURE_COOKIES=true` (already
 
 The scripts verify `SHA256SUMS` before restoring, refuse backups without a non-empty `data/app.db`, and refuse host-mode restores into non-empty data directories unless `--force` is passed. The backup destination must be empty or a previous Motion backup (marker file), so a mistyped `-o .` cannot delete live data. Docker-mode restore clears stale database/WAL/media files, fixes volume ownership, recreates the container so a restored `.env`/encryption key is loaded, and waits for `/health` before reporting success. Host mode removes stale files when `--force` is used. If the backup has no `env` file, the scripts warn: encrypted media cannot be read without the original `MOTION_ENCRYPTION_KEY`. Keep backups private.
 
-Docker mode was written against the compose container name `motion` and could not be machine-tested in this environment (Docker is unavailable here); host mode is tested.
+Host and Docker modes were both exercised here. The Docker test used an isolated Compose project with the same image and volume layout; the owner should still rehearse once against the real reverse proxy, production `.env`, and DNS/TLS setup.
 
 ### Upgrade
 Pull new code, rebuild image, restart containers. Migrations run on startup. Media and jobs created before accounts existed have no owner; they are hidden from every account and excluded from retention cleanup. After upgrading, assign them once with:

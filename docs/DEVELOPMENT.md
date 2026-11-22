@@ -143,6 +143,26 @@ The API integration helper `requireVideoTools` skips tests when `ffmpeg` or `ffp
 - API feature tests: video and job deletion, edit-project CRUD, timeline-project CRUD/render, preview-asset endpoints, and the email-verification flow
 - timeline model tests: structure/asset validation, time math, simple-vs-compose render-plan translation, leading gaps, base-clip volume forcing compose, and overlay audio
 
+### Container smoke test
+
+The image and an isolated Compose project can be exercised without touching the
+real deployment. Do **not** run the repository Compose file directly: it uses
+`container_name: motion` and the external `homelab` network. Use a temporary
+copy/override with a unique container name, volumes, network and spare port:
+
+```bash
+# /tmp/motion-smoke/docker-compose.yml: same build context, but
+# container_name: motion-smoke, disposable volumes, network and port 18089.
+docker compose -f /tmp/motion-smoke/docker-compose.yml up -d --build
+docker exec motion-smoke id                         # non-root motion user
+docker exec motion-smoke sh -c 'command -v ffmpeg; command -v sqlite3; fc-list | grep -ci dejavu'
+docker compose -f /tmp/motion-smoke/docker-compose.yml down -v
+```
+
+For the full check used for this release, see `PROJECT_RELEASE_READINESS.md`
+§4.7: health, encryption, range serving, text-overlay rendering, restart,
+Docker-mode backup/restore, and online SQLite backup.
+
 ### Recorded result
 
 At the time this documentation was written, the following passed on Linux with Go 1.27.3 and FFmpeg/FFprobe n9.0.2:
