@@ -189,7 +189,7 @@ Request:
 - Allowed video extensions: `.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.3gp`
 - Allowed image extensions: `.png`, `.jpg`, `.jpeg`, `.webp`
 - Videos must contain a video stream, last at most `MAX_DURATION_SECONDS` (default 300 s), and have width ≤ `MAX_WIDTH` (default 1920) and height ≤ `MAX_HEIGHT` (default 1080). Images must have readable dimensions within the same resolution limits.
-- Per-user quotas apply: active uploads, source-file count, stored bytes, and the free-disk guard.
+- Per-user quotas apply: active uploads, source-file count, completed outputs, stored bytes, and the free-disk guard.
 - Uploads are rate-limited per client IP (`RATE_LIMIT_UPLOAD`, default 30 per minute).
 
 Example:
@@ -353,6 +353,8 @@ Success `202 Accepted` with a [job response](#job-response), status `queued`.
 | `409` | `{"error":"the original file is no longer available"}` | Original path exists in the database but the file is gone |
 | `409` | `{"error":"video already has an active job"}` | Another queued/processing/cancel-requested job exists for the video |
 | `429` | `{"error":"too many active jobs; try again later"}` | The user's concurrent-job quota is reached |
+| `429` | `{"error":"output limit reached; delete an old job or output first"}` | The user's `MAX_OUTPUTS_PER_USER` limit is reached |
+| `429` | `{"error":"quota exceeded: ..."}` | The user's stored-byte or free-disk quota would be exceeded |
 | `500` | `{"error":"failed to save processing request"}` | Stored job JSON could not be marshaled |
 | `500` | `{"error":"failed to queue video"}` | Database failure while creating the job |
 
@@ -587,7 +589,7 @@ Schemas:
 
 | Method | Path | Purpose | Notable responses |
 | --- | --- | --- | --- |
-| `GET` | `/api/edit-projects` | List the user's projects | `200` array |
+| `GET` | `/api/edit-projects` | List the user's projects | `200` array of `{id, videoId, name, createdAt, updatedAt}` summaries |
 | `POST` | `/api/edit-projects` | Create a project | `201`; `400` missing name/invalid request; `404` video not found |
 | `GET` | `/api/edit-projects/{id}` | Get one project | `200`; `404` |
 | `PUT` | `/api/edit-projects/{id}` | Update name and/or operations | `200`; `400`; `404`; `409` source video unavailable |
@@ -648,7 +650,7 @@ default to `1`, and an omitted track is visible and unmuted. Text clips carry a
 
 | Method | Path | Purpose | Notable responses |
 | --- | --- | --- | --- |
-| `GET` | `/api/timeline-projects` | List the user's timelines | `200` array |
+| `GET` | `/api/timeline-projects` | List the user's timelines | `200` array of `{id, name, revision, updatedAt}` summaries |
 | `POST` | `/api/timeline-projects` | Create a timeline | `201`; `400` invalid (missing name, unsupported schema, too many tracks/clips) |
 | `GET` | `/api/timeline-projects/{id}` | Get one timeline | `200`; `404` |
 | `PUT` | `/api/timeline-projects/{id}` | Save a timeline | `200`; `400`; `404`; `409` stale `revision` |

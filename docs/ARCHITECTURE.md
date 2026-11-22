@@ -40,18 +40,20 @@ This document describes the current implementation in the repository. It is inte
 
 ## Startup sequence
 
-1. `logger.Init()` initializes stdout/stderr loggers.
-2. `config.Load()` reads and validates environment configuration.
-3. `storage.New(cfg)` builds the storage manager (and validates the encryption key when set). `motion encrypt-media`/`decrypt-media` run here and exit.
-4. `ensureDirectories()` creates the data directory and storage directories (upload/output/temp).
-5. `db.Open("<data>/app.db")` opens SQLite, sets WAL journaling, a 5-second busy timeout, foreign keys on, and a single database connection.
-6. Migrations are applied.
-7. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)` creates a manager with the configured worker count and per-job deadline.
-8. `sweepTempFiles()` removes stale scratch files, then `manager.Recover()` repairs jobs left `processing` or `cancel_requested`.
-9. A signal-aware context listens for `SIGINT` and `SIGTERM`.
-10. `manager.Start(ctx)` launches workers; the cleanup and token-sweeper goroutines start.
-11. `http.Server` listens on `:<PORT>` (default 8080), serves `./web`, and uses a 10-second header timeout.
-12. On signal or server failure, HTTP shutdown is given 15 seconds, then `manager.Stop()` cancels workers and waits for them.
+1. `main` sets a restrictive `0077` umask so new databases, media, backups and temp files are private.
+2. `logger.Init()` initializes stdout/stderr loggers.
+3. `config.Load()` reads and validates environment configuration.
+4. `storage.New(cfg)` builds the storage manager (and validates the encryption key when set). `motion encrypt-media`/`decrypt-media`/`claim-legacy` run here and exit.
+5. `ensureDirectories()` creates the data directory and storage directories (upload/output/temp/preview) with `0700` permissions.
+6. When encryption is enabled, old plaintext preview-cache files are removed; previews are regenerated on demand and not cached in that mode.
+7. `db.Open("<data>/app.db")` opens SQLite with WAL journaling, a 5-second busy timeout, foreign keys on, and a single connection. The pragmas are part of the DSN so they survive connection replacement; the database and WAL/SHM files are chmodded `0600`.
+8. Migrations are applied. Startup warns when legacy videos/jobs still have a `NULL` owner; `claim-legacy <email>` assigns them explicitly.
+9. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)` creates a manager with the configured worker count and per-job deadline.
+10. `sweepTempFiles()` removes stale scratch files, then `manager.Recover()` repairs jobs left `processing` or `cancel_requested`.
+11. A signal-aware context listens for `SIGINT` and `SIGTERM`.
+12. `manager.Start(ctx)` launches workers; the cleanup and token-sweeper goroutines start.
+13. `http.Server` listens on `:<PORT>` (default 8080), serves `./web`, and uses a 10-second header timeout.
+14. On signal or server failure, HTTP shutdown is given 15 seconds, then `manager.Stop()` cancels workers and waits for them.
 
 The cleaner is not tied to the shutdown context. The process exits after `main` returns, so this is not a long-running leak in normal operation.
 
@@ -64,9 +66,9 @@ The cleaner is not tied to the shutdown context. The process exits after `main` 
    - Requires an extension and checks it against the allowlist.
    - Rejects files over `MAX_UPLOAD_BYTES`.
    - Generates a UUID and writes to a temp file, then `storage.StoreUpload` moves it to `uploads/<uuid><lowercase-ext>`, encrypting it when `MOTION_ENCRYPTION_KEY` is set.
-   - Runs FFprobe and parses the JSON metadata.
-   - Rejects duration > `MAX_DURATION_SECONDS`, width > `MAX_WIDTH`, or height > `MAX_HEIGHT`.
-   - Requires a video stream (`meta.Width != 0`).
+   - Runs FFprobe and parses the JSON metadata. Attached cover-art streams (`disposition.attached_pic`) are ignored when selecting the real video stream, and a missing format duration falls back to the stream duration.
+   - Rejects videos with unknown/non-positive duration, duration > `MAX_DURATION_SECONDS`, width > `MAX_WIDTH`, or height > `MAX_HEIGHT`.
+   - Requires a video stream (`meta.Width != 0`). Images are classified by the probed container (`png_pipe`, `jpeg_pipe`, `webp_pipe`, `image2`), not by codec alone.
    - Inserts a `videos` row with status `uploaded`, progress 0, original path/name, bytes written, duration, width, height, and encryption state.
    - Removes the stored file if probing, validation, or persistence fails.
    - Classifies failures as client (`400`), quota (`429`), or internal (`500`).
@@ -81,14 +83,16 @@ The upload is not transcoded. The stored original keeps its extension and origin
 3. It decodes a `ProcessRequest` from a body limited to 1 MiB.
 4. `ValidateProcessRequest` enforces operation count, types, parameters, and ordering.
 5. Any video referenced by an operation (`audioSourceId`, clip `videoId`) is checked for same-user ownership; otherwise the request is rejected.
-6. The request is marshaled to JSON and passed to `JobStore.CreateQueuedLimited`, which enforces the per-user concurrent-job quota.
-7. `CreateQueued` runs in a transaction:
+6. `quota.Manager.VerifyJob` checks output count, stored bytes and free disk. Active jobs count as future outputs, and their source size is used as a conservative output-size estimate.
+7. The request is marshaled to JSON and passed to `JobStore.CreateQueuedLimited`, which enforces the per-user concurrent-job and output limits atomically.
+8. `CreateQueued` runs in a transaction:
    - Reads `original_path` and `original_name` from the video (snapshot into the job).
    - Counts active jobs for the video and rejects with `ErrActiveJob` if any exist.
+   - Counts queued/processing/completed jobs for the user and rejects with `ErrOutputQuotaExceeded` at the output limit.
    - Inserts a job with a new UUID, status `queued`, progress 0, and `created_at` from SQLite.
    - Updates the video to `queued`, stores operations, resets progress/error, and clears the latest `output_path`.
    - The partial unique index `idx_jobs_one_active_per_video` is a second guard against concurrent creation.
-8. The handler calls `manager.Notify()` and returns `202` with the job. Exceeding the per-user job quota returns `429`.
+9. The handler calls `manager.Notify()` and returns `202` with the job. Exceeding the per-user job/output/storage quota returns `429`.
 
 ## Worker claim and execution
 
@@ -320,7 +324,7 @@ Creates `users` (id, email, password_hash, email_verified, timestamps), `session
 
 ### Migration 4 — ownership
 
-Adds `videos.user_id` and `jobs.user_id` so resources can be scoped to an account.
+Adds `videos.user_id` and `jobs.user_id` so resources can be scoped to an account. Rows created before this migration keep `NULL`; they are hidden from every account and excluded from retention cleanup until an operator runs `motion claim-legacy <email>`.
 
 ### Migration 5 — storage & verification
 
@@ -395,7 +399,8 @@ generated per request instead of persisted):
 - `preview/preview.go` keys cache files by video id and parameters
   (`strip_<id>_<count>_<h>.jpg`, `wave_<id>_<buckets>.json`), guards each key with
   a per-key lock so concurrent requests do not duplicate work, and removes a
-  video's files when it is deleted.
+  video's files when it is deleted. Generation is bounded by a 90-second
+  context deadline so a crafted file cannot hold a preview slot forever.
 
 The editor positions filmstrip frames purely with CSS
 (`background-size`/`background-position-x`/`background-repeat`) and draws each
@@ -405,7 +410,7 @@ without regenerating media per page load.
 ## File layout
 
 ```text
-uploads/<video-id><lowercase-ext>      # original upload
+uploads/<video-id><lowercase-ext>      # original upload (0600 when created by the app)
 outputs/<job-id>.mp4                   # completed video output
 outputs/<job-id>.mp3                   # completed audio output
 outputs/.<job-id>.part.mp4             # temporary video output
@@ -427,8 +432,8 @@ All paths are relative to the process working directory. Starting the server fro
 - CORS is restricted to `TRUSTED_ORIGINS`.
 - The server binds all interfaces and there is no in-app TLS; use a reverse proxy.
 - Extension and body-size checks happen before saving, while duration, resolution, and stream checks happen after upload and probing. Uploads reserve a per-user active-upload slot and enforce stored-file/byte and free-disk quotas.
-- FFmpeg runs unsandboxed with no CPU, memory, or wall-clock limit.
-- Encryption at rest is opt-in and covers media files, not the SQLite database.
+- FFmpeg runs unsandboxed with no CPU or memory limit. Each job has a wall-clock `JOB_TIMEOUT` (default 30m), including the final output save/encrypt step.
+- Encryption at rest is opt-in and covers media files, not the SQLite database. The migration writes a wrapped-key sidecar before replacing a plaintext file and removes it after the database update; interrupted runs are recoverable, and a file that is already ciphertext without a known key is reported instead of double-encrypted.
 - Progress is approximate for trim/speed pipelines.
 - Progress writes can be frequent (one transaction per FFmpeg progress line).
 - Completion/cancellation races are handled atomically in the database, but a cancellation request that arrives just after completion returns a conflict and does not undo the output.

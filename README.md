@@ -55,7 +55,7 @@ The project is aimed at developers and hobbyists who want a small, readable exam
 
 The extension check is not a codec guarantee. Files are also probed with FFprobe, and corrupt or non-media files are rejected. Because the size limit applies to the whole multipart request, a file very close to the limit can fail due to multipart overhead. Audio-only uploads are currently rejected by the video-stream check. Video-only uploads are accepted; `trim`, `speed`, `flip`, `slice`, `remove_section`, and `concat` work without audio, while `volume`, `to_audio`, `add_audio`, and `replace_audio` require audio and fail with an explicit missing-audio job error. Images (PNG/JPEG/WebP) are stored as still assets, reported with `kind: "image"`, and can be placed on image tracks in the timeline editor; quick processing operations reject them. Invalid media and other client mistakes return `400`; quota and rate-limit rejections return `429`; storage, probing-infrastructure, and database failures return `500`.
 
-Per-user quotas are enforced in addition to the per-file limits: at most `MAX_ACTIVE_UPLOADS_PER_USER` concurrent uploads, `MAX_SOURCE_FILES_PER_USER` stored sources, `MAX_OUTPUTS_PER_USER` stored outputs, `MAX_STORED_BYTES_PER_USER` total bytes, and `MAX_CONCURRENT_JOBS_PER_USER` active jobs. A global cap (`MAX_GLOBAL_CONCURRENT_JOBS`) and a free-disk guard (`MIN_FREE_DISK_BYTES`) apply too; the disk check fails open if the filesystem cannot be queried.
+Per-user quotas are enforced in addition to the per-file limits: at most `MAX_ACTIVE_UPLOADS_PER_USER` concurrent uploads, `MAX_SOURCE_FILES_PER_USER` stored sources, `MAX_OUTPUTS_PER_USER` stored outputs, `MAX_STORED_BYTES_PER_USER` total bytes, and `MAX_CONCURRENT_JOBS_PER_USER` active jobs. Output-count, byte and disk limits are checked again before a job is queued, and active jobs count as future outputs so repeated processing cannot bypass them. A global cap (`MAX_GLOBAL_CONCURRENT_JOBS`) and a free-disk guard (`MIN_FREE_DISK_BYTES`) apply too; the disk check fails open if the filesystem cannot be queried.
 
 ### Implemented security & ops features
 
@@ -263,7 +263,7 @@ Configuration is via environment variables (loaded by `internal/config`). See `.
 | Upload directory | `uploads` | `MOTION_UPLOAD_DIR` | Created on startup. |
 | Output directory | `outputs` | `MOTION_OUTPUT_DIR` | Created on startup. |
 | Temp directory | `<MOTION_DATA_DIR>/tmp` | `MOTION_TEMP_DIR` | Scratch space for probing and concat. Created on startup. |
-| Preview directory | `<MOTION_DATA_DIR>/previews` | `MOTION_PREVIEW_DIR` | Cached thumbnail filmstrips and waveform peaks. Created on startup. |
+| Preview directory | `<MOTION_DATA_DIR>/previews` | `MOTION_PREVIEW_DIR` | Cached thumbnail filmstrips and waveform peaks. Created on startup; purged at startup when encryption is enabled. |
 | Worker count | `3` | `MAX_GLOBAL_CONCURRENT_JOBS` | Number of concurrent processing workers. |
 | Session TTL | `24h` | `SESSION_TTL` | |
 | Session idle TTL | `2h` | `SESSION_IDLE_TTL` | Must not exceed `SESSION_TTL`. |
@@ -272,7 +272,7 @@ Configuration is via environment variables (loaded by `internal/config`). See `.
 | Trusted proxies | empty | `TRUSTED_PROXIES` | Comma-separated IPs/CIDRs whose `X-Forwarded-For` is trusted for rate limiting. |
 | Rate limits | login 10/min, register 5/min, reset 3/hour, verify 5/hour, upload 30/min | `RATE_LIMIT_LOGIN`, `RATE_LIMIT_REGISTER`, `RATE_LIMIT_RESET`, `RATE_LIMIT_VERIFY`, `RATE_LIMIT_UPLOAD` | |
 | SMTP | disabled | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | When unset, reset/verification emails are not sent. |
-| Require email verification | `false` | `REQUIRE_EMAIL_VERIFICATION` | When true, unverified accounts cannot upload or process. |
+| Require email verification | `false` | `REQUIRE_EMAIL_VERIFICATION` | When true, unverified accounts cannot upload or process. Requires `SMTP_HOST` or `DEV_EMAIL_OUTBOX=true`; startup fails otherwise. |
 | Verification token TTL | `24h` | `EMAIL_VERIFICATION_TTL` | |
 | Development outbox | `false` | `DEV_EMAIL_OUTBOX` | Set `true` in development to write outgoing mail to `<MOTION_DATA_DIR>/outbox.log`. Never enable in production. |
 | Encryption master key | empty (disabled) | `MOTION_ENCRYPTION_KEY` | Base64 32 bytes (`openssl rand -base64 32`). Invalid keys fail startup. |
@@ -289,8 +289,8 @@ Configuration is via environment variables (loaded by `internal/config`). See `.
 | Concurrent jobs per user | `2` | `MAX_CONCURRENT_JOBS_PER_USER` | |
 | Global concurrent jobs | `3` | `MAX_GLOBAL_CONCURRENT_JOBS` | Also the worker count. |
 | Total storage bytes | 50 GiB | `MAX_TOTAL_STORAGE_BYTES` | |
-| Minimum free disk | 1 GiB | `MIN_FREE_DISK_BYTES` | Uploads are refused below this; fails open if the disk cannot be queried. |
-| Maximum operations | 10 | — | `internal/validation/validate.go` |
+| Minimum free disk | 1 GiB | `MIN_FREE_DISK_BYTES` | Uploads and new jobs are refused below this; fails open if the disk cannot be queried. |
+| Maximum operations | 20 | — | `internal/validation/validate.go` |
 | Speed range | 0.5–2.0 inclusive | — | `internal/validation/validate.go` |
 | CORS policy | Restricted by trusted origins (credentials allowed only for trusted origins) | — | `internal/api/middleware.go` |
 
@@ -311,7 +311,7 @@ New media is encrypted as it is stored; the database keeps a wrapped per-file ke
 ./motion decrypt-media   # decrypt all existing files in place
 ```
 
-Both commands require `MOTION_ENCRYPTION_KEY` and are safe to re-run; files already in the target state are skipped. **Back up the key separately from the media** — without it, encrypted files cannot be recovered.
+Both commands require `MOTION_ENCRYPTION_KEY` and are safe to re-run; files already in the target state are skipped. A file can be referenced by both a video row and a job row, so the migration processes each path once. A wrapped-key sidecar is written before a plaintext file is replaced; if the process is interrupted, the next run recovers the key instead of leaving the file unreadable. The command exits non-zero if any file or database update fails. When encryption is enabled at startup, any old plaintext preview cache is deleted (previews are regenerated on demand and are not cached in encrypted mode). **Back up the key separately from the media** — without it, encrypted files cannot be recovered.
 
 ## Usage guide
 
@@ -538,13 +538,13 @@ The database and filesystem are separate stores. Deleting rows does not automati
 
 ### Backup advice
 
-For a consistent backup, either stop the application and copy `data/app.db` (plus `data/app.db-wal` and `data/app.db-shm` if present) along with `uploads/` and `outputs/`, or use SQLite's online backup while the app is running:
+For a consistent backup, use `scripts/backup.sh`. It stops the service for a snapshot by default, or uses SQLite's online backup with `--online` (which still copies media while the service is running). A raw copy of `data/app.db` plus its WAL/SHM files while the app is writing can produce an inconsistent database:
 
 ```bash
 sqlite3 data/app.db ".backup '/path/to/app-backup.db'"
 ```
 
-Back up the media directories separately and together with the database so rows and files stay consistent. The SQLite CLI is optional for the application but useful for inspection and backups.
+Back up the media directories together with the database so rows and files stay consistent. The SQLite CLI is included in the Docker image and is useful for inspection and online backups.
 
 ## Testing and troubleshooting
 
@@ -591,10 +591,10 @@ For detailed troubleshooting and manual tests, see [docs/DEVELOPMENT.md](docs/DE
 **This application has authentication, session management, CSRF protection, and per-user ownership, but it is not fully hardened for production use by default.**
 
 - **Authentication/Authorization:** User registration/login, password hashing (bcrypt), session cookies (`HttpOnly`, `SameSite=Lax`), idle/absolute session TTLs, password change revokes other sessions, password reset via token (rate-limited), optional email verification with single-use hashed tokens. All video/job/edit-project endpoints require authentication; resources are filtered by ownership, including any other video referenced by an operation.
-- **CSRF:** Double-submit CSRF protection is enforced for state-changing requests when using cookie-based auth (CSRF cookie + `X-CSRF-Token` header or `_csrf` form field).
+- **CSRF:** Double-submit CSRF protection is enforced for state-changing requests when using cookie-based auth (CSRF cookie + `X-CSRF-Token` header).
 - **Network/CORS:** HTTP server binds to all interfaces by default. CORS is restricted by `TRUSTED_ORIGINS` (comma-separated); credentials are only allowed for trusted origins. Untrusted cross-origin requests without trust are handled strictly.
 - **Rate limiting:** In-memory rate limits on login/register/password-reset/verification endpoints. When `TRUSTED_PROXIES` is configured, `X-Forwarded-For` is honoured only for peers inside the trusted ranges; otherwise the direct peer address is always used, so clients cannot spoof their identity.
-- **Input validation & media safety:** Upload validation checks extension, size, and FFprobe metadata (duration/resolution/stream), plus per-user and global quotas and a free-disk guard. FFmpeg still processes untrusted media at the server privilege level with no sandbox, CPU/memory limit, or job timeout.
+- **Input validation & media safety:** Upload validation checks extension, size, and FFprobe metadata (duration/resolution/stream), plus per-user and global quotas and a free-disk guard. Processing jobs have a wall-clock `JOB_TIMEOUT` (default 30m) and are killed when it expires. FFmpeg still processes untrusted media at the server privilege level with no sandbox or CPU/memory limit.
 - **File handling:** Uploaded files stored with generated UUID names under `uploads/`; original filenames sanitized via `filepath.Base` for display/headers. File-serving routes validate paths are within allowed directories (`uploads/`, `outputs/`), use paths from the database, and enforce ownership. API responses omit internal filesystem paths.
 - **Storage:** Media can be encrypted at rest (AES-256-GCM with per-file keys wrapped by `MOTION_ENCRYPTION_KEY`). Encryption is opt-in and does not cover the SQLite database file. When encryption is disabled, media is stored in plaintext.
 - **Other:** Manual video/job deletion endpoints exist; limited audit logging; no malware scanning.
@@ -650,7 +650,7 @@ To expose Motion directly instead, add a `ports: ["8080:8080"]` mapping (only if
 - `motion_outputs` persists `outputs/` (processed files)
 
 ### Configuration
-Configure via environment variables in `docker-compose.yml` or `.env`. See `.env.example` for all options. The container runs as non-root user `motion`, uses `ffmpeg` from the base image, and has a health check on `GET /health`.
+Configure via environment variables in `docker-compose.yml` or `.env`. See `.env.example` for all options. The container runs as non-root user `motion`, uses `ffmpeg` from the base image, includes DejaVu fonts for `drawtext`, `sqlite3` for online backups, and has a health check on `GET /health`. The build uses the target platform's architecture, so `docker buildx --platform linux/arm64` produces an arm64 binary.
 
 `.env.example` is safe to copy for Docker: `APP_ENV` and `SECURE_COOKIES` are commented out so the image's production defaults apply (`APP_ENV=production`, secure cookies on), and `DEV_EMAIL_OUTBOX=false` keeps one-time email tokens off disk. For plain-HTTP local development, uncomment `APP_ENV=development` and set `DEV_EMAIL_OUTBOX=true` if you want links in `data/outbox.log`.
 
@@ -671,7 +671,7 @@ Run behind a reverse proxy and terminate TLS. Set `SECURE_COOKIES=true` (already
 ```bash
 # Docker: stops the container for a consistent snapshot, then starts it again.
 ./scripts/backup.sh                 # writes ./motion-backup-<UTC timestamp>/
-./scripts/backup.sh --online        # keep the service running (best effort)
+./scripts/backup.sh --online        # consistent SQLite backup; media is copied live
 ./scripts/restore.sh ./motion-backup-20261122T...
 
 # Direct installation (not Docker)
@@ -679,9 +679,18 @@ Run behind a reverse proxy and terminate TLS. Set `SECURE_COOKIES=true` (already
 ./scripts/restore.sh ./motion-backup-... --host-dir /opt/motion
 ```
 
-The scripts verify `SHA256SUMS` before restoring, refuse backups without a non-empty `data/app.db`, and refuse host-mode restores into non-empty data directories unless `--force` is passed. Docker-mode restore waits for the container's `/health` endpoint before reporting success. If the backup has no `env` file, the scripts warn: encrypted media cannot be read without the original `MOTION_ENCRYPTION_KEY`. Keep backups private.
+The scripts verify `SHA256SUMS` before restoring, refuse backups without a non-empty `data/app.db`, and refuse host-mode restores into non-empty data directories unless `--force` is passed. The backup destination must be empty or a previous Motion backup (marker file), so a mistyped `-o .` cannot delete live data. Docker-mode restore clears stale database/WAL/media files, fixes volume ownership, recreates the container so a restored `.env`/encryption key is loaded, and waits for `/health` before reporting success. Host mode removes stale files when `--force` is used. If the backup has no `env` file, the scripts warn: encrypted media cannot be read without the original `MOTION_ENCRYPTION_KEY`. Keep backups private.
 
 Docker mode was written against the compose container name `motion` and could not be machine-tested in this environment (Docker is unavailable here); host mode is tested.
 
 ### Upgrade
-Pull new code, rebuild image, restart containers. Migrations run on startup.
+Pull new code, rebuild image, restart containers. Migrations run on startup. Media and jobs created before accounts existed have no owner; they are hidden from every account and excluded from retention cleanup. After upgrading, assign them once with:
+
+```bash
+# host
+./motion claim-legacy you@example.com
+# Docker
+docker compose run --rm motion claim-legacy you@example.com
+```
+
+The command only touches rows whose `user_id` is `NULL`, and the startup log reports how many remain unowned.

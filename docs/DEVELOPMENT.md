@@ -124,7 +124,9 @@ The API integration helper `requireVideoTools` skips tests when `ffmpeg` or `ffp
 - volume factor boundaries at validation and service layers
 - job wall-clock timeout (`internal/job/timeout_test.go`)
 - FFprobe deadline enforcement (`internal/ffmpeg/ffprobe_test.go`)
-- quota concurrency under `-race`, in-flight reservations, and completed-output byte accounting (`internal/quota/quota_test.go`)
+- quota concurrency under `-race`, in-flight reservations, completed-output byte accounting, and pre-queue job/output checks (`internal/quota/quota_test.go`)
+- reset-token expiry with a non-UTC local timezone and token replacement/invalidation (`internal/db/reset_test.go`)
+- attached cover-art streams and stream-duration fallback (`internal/media/metadata_test.go`)
 - cleanup honours the configured retention window (`internal/job/cleanup_test.go`)
 - CSRF origin rejection for foreign unsafe requests (`internal/api/csrf_test.go`)
 - previews are not cached when encryption is enabled (`internal/api/preview_handlers_test.go`)
@@ -240,6 +242,30 @@ curl -s -c "$JAR" -b "$JAR" -X POST -H "Content-Type: application/json" -H "X-CS
 ```
 
 The complete route and payload reference is in [API.md](API.md).
+
+### Legacy media, encryption migration, and backups
+
+Media from a pre-account installation has no owner and is hidden from every account. Assign it once, then verify:
+
+```bash
+./motion claim-legacy you@example.com
+sqlite3 data/app.db "SELECT COUNT(1) FROM videos WHERE user_id IS NULL;"
+```
+
+Encryption migration is idempotent and processes a shared video/job output path once:
+
+```bash
+./motion encrypt-media
+./motion decrypt-media
+```
+
+Both commands exit non-zero if any file or database update fails. Test the backup scripts against a temporary host directory; the destination must be empty or a previous Motion backup, so `-o .` is refused instead of deleting live data:
+
+```bash
+./scripts/backup.sh --host-dir /tmp/motion-test
+./scripts/restore.sh /tmp/motion-backup-... --host-dir /tmp/motion-restore
+./scripts/backup.sh --online --host-dir /tmp/motion-test   # needs sqlite3
+```
 
 ## Inspecting state
 
