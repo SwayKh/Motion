@@ -56,6 +56,7 @@
 }
 :root,
 [data-theme="dark"] {
+  color-scheme: dark;
   --bg: #242522;
   --bg-elevated: #30312D;
   --surface: #30312D;
@@ -85,6 +86,7 @@
 }
 
 [data-theme="light"] {
+  color-scheme: light;
   --bg: #F4F0E8;
   --bg-elevated: #FFFCF6;
   --surface: #FFFCF6;
@@ -588,7 +590,7 @@ a:hover {
   padding: 8px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
-  background: var(--surface-2);
+  background-color: var(--surface-2);
   color: var(--text);
 }
 
@@ -617,7 +619,9 @@ a:hover {
 
 .btn-primary,
 .btn-secondary,
-.btn-cta {
+.btn-cta,
+.btn-choose,
+.btn-danger {
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -626,6 +630,21 @@ a:hover {
   border-radius: 999px;
   border: 1px solid transparent;
   font-weight: 600;
+}
+
+.btn-choose {
+  background: var(--accent);
+  color: #f7f3ee !important;
+}
+
+.btn-danger {
+  background: var(--danger);
+  color: #fff !important;
+}
+
+.btn-danger:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
 }
 
 .btn-primary {
@@ -796,11 +815,13 @@ a:hover {
   background: var(--bg-elevated);
 }
 
-.preview-body video {
+.preview-body video,
+.preview-body img {
   width: 100%;
   height: 100%;
   display: block;
   background: #000;
+  object-fit: contain;
 }
 
 .preview-empty {
@@ -897,6 +918,9 @@ a:hover {
 .modal-content {
   position: relative;
   width: min(560px, calc(100vw - 24px));
+  max-height: calc(100vh - 24px);
+  display: flex;
+  flex-direction: column;
   border-radius: var(--radius);
   border: 1px solid var(--border);
   background: var(--surface);
@@ -926,6 +950,7 @@ a:hover {
   flex-direction: column;
   gap: 12px;
   padding: 16px;
+  overflow: auto;
 }
 
 .dropzone {
@@ -1092,7 +1117,7 @@ a:hover {
 input,
 select,
 textarea {
-  background: var(--surface-2);
+  background-color: var(--surface-2);
   color: var(--text);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -1130,6 +1155,7 @@ select {
   appearance: none;
   background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16'%3E%3Cpath fill='%23B9B5A8' d='M4.293 5.293a1 1 0 011.414 0L8 7.586l2.293-2.293a1 1 0 111.414 1.414l-3 3a1 1 0 01-1.414 0l-3-3a1 1 0 010-1.414z'/%3E%3C/svg%3E");
   background-repeat: no-repeat;
+  background-size: 16px 16px;
   background-position: right 10px center;
   padding-right: 34px;
 }
@@ -1168,6 +1194,12 @@ select {
 
 .form-card h1 {
   margin: 0 0 18px 0;
+}
+
+.form-hint {
+  color: var(--muted);
+  font-size: 0.9rem;
+  margin: 0 0 12px;
 }
 
 .form-error {
@@ -1276,4 +1308,207 @@ select {
 .form-actions .btn-primary,
 .form-card .btn-primary {
   min-width: 120px;
+}
+
+
+/* ---------- Landing page ---------- */
+.landing {
+  max-width: 1100px;
+  margin: 0 auto;
+  padding: clamp(28px, 6vw, 72px) clamp(16px, 4vw, 36px);
+  display: flex;
+  flex-direction: column;
+  gap: clamp(28px, 5vw, 56px);
+}
+
+.landing-hero {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(260px, 0.8fr);
+  gap: clamp(20px, 4vw, 48px);
+  align-items: center;
+}
+
+.landing-kicker {
+  text-transform: uppercase;
+  letter-spacing: 0.12em;
+  font-size: 0.72rem;
+  color: var(--accent);
+  margin: 0 0 10px;
+}
+
+.landing h1 {
+  margin: 0 0 14px;
+  font-size: clamp(1.9rem, 4.2vw, 2.9rem);
+  line-height: 1.1;
+}
+
+.landing-sub {
+  color: var(--text-subtle);
+  font-size: 1.02rem;
+  line-height: 1.6;
+  max-width: 62ch;
+  margin: 0;
+}
+
+.landing .landing-actions {
+  justify-content: flex-start;
+  margin: 22px 0 0;
+}
+
+.landing-panel {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: clamp(18px, 3vw, 26px);
+}
+
+.landing-section-title {
+  font-size: 1.25rem;
+  margin: 0 0 16px;
+}
+
+.landing-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(230px, 1fr));
+  gap: 14px;
+}
+
+.landing-card h3 {
+  margin: 0 0 8px;
+  font-size: 1rem;
+}
+
+.landing-card p {
+  margin: 0;
+  color: var(--text-subtle);
+  font-size: 0.9rem;
+  line-height: 1.55;
+}
+
+.landing-steps {
+  margin: 0;
+  padding-left: 1.2rem;
+  display: grid;
+  gap: 10px;
+  color: var(--text-subtle);
+}
+
+.landing-steps strong {
+  color: var(--text);
+}
+
+.landing-hero-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.landing-track {
+  display: flex;
+  gap: 6px;
+  height: 34px;
+}
+
+.landing-clip {
+  flex: 1;
+  border-radius: 6px;
+  opacity: 0.85;
+}
+
+.landing-clip.video {
+  background: linear-gradient(180deg, rgba(188, 112, 85, 0.85), rgba(188, 112, 85, 0.5));
+}
+
+.landing-clip.video.short {
+  flex: 0.55;
+}
+
+.landing-clip.image {
+  background: linear-gradient(180deg, rgba(120, 110, 190, 0.85), rgba(120, 110, 190, 0.5));
+}
+
+.landing-clip.text {
+  flex: 0.7;
+  background: linear-gradient(180deg, rgba(185, 154, 91, 0.85), rgba(185, 154, 91, 0.5));
+}
+
+.landing-clip.audio {
+  background: linear-gradient(180deg, rgba(85, 117, 99, 0.85), rgba(85, 117, 99, 0.5));
+}
+
+.landing-preview-note {
+  margin: 4px 0 0;
+  font-size: 0.75rem;
+  color: var(--muted);
+}
+
+.landing-footer {
+  padding: 24px;
+  text-align: center;
+  color: var(--text-subtle);
+}
+
+@media (max-width: 760px) {
+  .landing-hero {
+    grid-template-columns: 1fr;
+  }
+}
+
+/* ---------- App callouts and banners ---------- */
+.verify-banner {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  margin-bottom: 16px;
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, var(--border));
+  background: var(--accent-soft);
+  border-radius: var(--radius);
+  font-size: 0.9rem;
+}
+
+.editor-section {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--surface);
+  padding: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.editor-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.render-actions {
+  display: flex;
+  gap: 12px;
+  margin-top: 8px;
+  flex-wrap: wrap;
+}
+
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+
+.history-error {
+  color: var(--danger);
+  font-size: 0.75rem;
+  margin: 4px 0 0;
+  word-break: break-word;
 }

@@ -82,16 +82,18 @@ if (resetReqForm) {
   resetReqForm.addEventListener("submit", async (e) => {
     e.preventDefault();
     const email = document.getElementById("email").value;
-    const msg = document.getElementById("msg");
+    const msg = document.getElementById("error");
     msg.textContent = "";
     try {
       const res = await apiFetch("/api/auth/password/reset/request", {
         method: "POST",
         body: { email },
       });
-      await res.json();
-      msg.style.color = "var(--accent)";
-      msg.textContent = "If an account exists, a reset request was processed.";
+      const data = await res.json().catch(() => ({}));
+      msg.style.color = res.ok ? "var(--accent)" : "var(--danger)";
+      msg.textContent = res.ok
+        ? "If an account exists, a reset request was processed."
+        : data.error || "Request failed";
     } catch (err) {
       msg.style.color = "var(--danger)";
       msg.textContent = "Request failed";
@@ -99,11 +101,46 @@ if (resetReqForm) {
   });
 }
 
+// Email verification page
+const verifyMessage = document.getElementById("verifyMessage");
+if (verifyMessage) {
+  const errorDiv = document.getElementById("error");
+  const params = new URLSearchParams(window.location.search);
+  // Tokens live in the fragment so they are never sent to the server or logged
+  // by a reverse proxy. Query strings are still accepted for old links.
+  const token =
+    new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") ||
+    params.get("token") ||
+    "";
+  if (!token) {
+    verifyMessage.textContent = "This verification link is missing its token.";
+    errorDiv.textContent = "Open the link from your verification email again.";
+  } else {
+    (async () => {
+      try {
+        const res = await apiFetch("/api/auth/verify", { method: "POST", body: { token } });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok) {
+          verifyMessage.textContent = "Verification failed.";
+          errorDiv.textContent = data.error || "Invalid or expired verification link.";
+          return;
+        }
+        verifyMessage.textContent = "Your email address is verified. You can now use Motion.";
+      } catch (err) {
+        verifyMessage.textContent = "Verification failed.";
+        errorDiv.textContent = "Could not reach the server.";
+      }
+    })();
+  }
+}
+
 // Password reset
 const resetForm = document.getElementById("resetForm");
 if (resetForm) {
   const params = new URLSearchParams(window.location.search);
-  const token = params.get("token");
+  const token =
+    new URLSearchParams(window.location.hash.replace(/^#/, "")).get("token") ||
+    params.get("token");
   if (token) {
     document.getElementById("token").value = token;
   }

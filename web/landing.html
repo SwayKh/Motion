@@ -1,12 +1,24 @@
 <!doctype html>
-<html lang="en">
+<html lang="en" data-theme="dark">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <meta name="description" content="Motion - Browser-based video editor powered by FFmpeg" />
-    <title>Motion - Browser-based Video Editor</title>
+    <meta name="description" content="Motion — self-hosted browser video editor and processor powered by FFmpeg" />
+    <title>Motion — Browser-based Video Editor</title>
     <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="/styles.css" />
+    <script>
+      (function () {
+        try {
+          const stored = localStorage.getItem("motion:theme");
+          const prefersDark = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          if (stored === "light") document.documentElement.dataset.theme = "light";
+          else if (stored === "dark") document.documentElement.dataset.theme = "dark";
+          else if (prefersDark) document.documentElement.dataset.theme = "dark";
+          else document.documentElement.dataset.theme = "light";
+        } catch (e) {}
+      })();
+    </script>
   </head>
   <body>
     <header class="topbar landing-header">
@@ -17,66 +29,77 @@
             <path d="M12 12.5v7l6-3.5-6-3.5Z" fill="currentColor" />
           </svg>
         </div>
-        <div class="brand-copy">
-          <span class="brand-name">MOTION</span>
-        </div>
+        <div class="brand-copy"><span class="brand-name">MOTION</span></div>
       </div>
       <nav class="topbar-actions landing-actions">
         <a class="btn btn-ghost" href="/login.html">Log in</a>
         <a class="btn btn-primary" href="/register.html">Get started</a>
       </nav>
     </header>
-    <main class="app" style="grid-template-columns: 1fr;">
-      <section class="workspace" style="margin: 0 auto; max-width: 1100px; width: 100%;">
-        <div class="workspace-content" style="display: block;">
-          <header class="workspace-head">
-            <h1>Motion — Browser-based video processing with FFmpeg</h1>
-            <p>Upload, trim, adjust speed and volume, flip, or extract audio directly in your browser.</p>
-          </header>
-          <div class="workspace-body">
-            <section class="panel preview-panel" aria-label="Hero">
-              <div style="padding: 24px;">
-                <h2 style="margin-top: 0;">Edit videos without leaving your browser</h2>
-                <p>Motion provides a browser-based interface for uploading and processing video using FFmpeg. Build a processing pipeline, track jobs with live progress, preview and download results.</p>
-                <div style="margin-top: 16px;">
-                  <a class="btn btn-choose" href="/register.html">Get started</a>
-                  <a class="btn btn-ghost" href="/login.html">Log in</a>
-                </div>
-              </div>
-            </section>
-            <section class="panel editor-panel" aria-label="Features">
-              <div style="padding: 24px;">
-                <h2 style="margin-top: 0;">Features</h2>
-                <ul>
-                  <li>Video trimming</li>
-                  <li>Speed adjustment</li>
-                  <li>Volume adjustment</li>
-                  <li>Horizontal/vertical flipping</li>
-                  <li>Audio extraction (to_audio)</li>
-                  <li>Processing progress and job tracking</li>
-                  <li>Preview and download outputs</li>
-                </ul>
-              </div>
-            </section>
-            <section class="panel process-panel" aria-label="How it works">
-              <div style="padding: 24px;">
-                <h2 style="margin-top: 0;">How it works</h2>
-                <ol>
-                  <li>Upload a supported media file</li>
-                  <li>Choose the processing operation and parameters</li>
-                  <li>Process, preview, and download the result</li>
-                </ol>
-                <div style="margin-top: 16px;">
-                  <a class="btn btn-choose" href="/register.html">Sign up to start</a>
-                </div>
-              </div>
-            </section>
+
+    <main class="landing">
+      <section class="landing-hero">
+        <div>
+          <p class="landing-kicker">Self-hosted · FFmpeg · No cloud</p>
+          <h1>Edit and process video in your browser.</h1>
+          <p class="landing-sub">
+            Upload a clip, trim it, join clips, mix audio and layer text, images or picture-in-picture
+            on a real multitrack timeline. Motion renders on your own server and gives you the finished file.
+          </p>
+          <div class="landing-actions">
+            <a class="btn btn-primary" href="/register.html">Create an account</a>
+            <a class="btn btn-ghost" href="/login.html">Log in</a>
           </div>
         </div>
+        <div class="landing-panel landing-hero-card" aria-hidden="true">
+          <div class="landing-track"><span class="landing-clip video"></span><span class="landing-clip video short"></span></div>
+          <div class="landing-track"><span class="landing-clip image"></span><span class="landing-clip text"></span></div>
+          <div class="landing-track"><span class="landing-clip audio"></span></div>
+          <p class="landing-preview-note">Multitrack timeline · video, image, text and audio</p>
+        </div>
+      </section>
+
+      <section aria-labelledby="featuresHeading">
+        <h2 id="featuresHeading" class="landing-section-title">What you can do</h2>
+        <div class="landing-grid">
+          <article class="landing-panel landing-card">
+            <h3>Multitrack editor</h3>
+            <p>Video, audio, image and text tracks with trimming, splitting, ripple edits and per-clip volume, opacity and position.</p>
+          </article>
+          <article class="landing-panel landing-card">
+            <h3>Quick operations</h3>
+            <p>Trim, change speed, adjust volume, flip, extract audio or join clips without opening the timeline.</p>
+          </article>
+          <article class="landing-panel landing-card">
+            <h3>Thumbnails &amp; waveforms</h3>
+            <p>The timeline shows real filmstrips and audio waveforms, generated once and cached on the server.</p>
+          </article>
+          <article class="landing-panel landing-card">
+            <h3>Reliable jobs</h3>
+            <p>Renders run as background jobs with progress, cancellation, crash recovery and a per-job timeout.</p>
+          </article>
+          <article class="landing-panel landing-card">
+            <h3>Your data stays yours</h3>
+            <p>Per-user libraries, quotas, optional AES-256-GCM encryption at rest and no third-party media services.</p>
+          </article>
+          <article class="landing-panel landing-card">
+            <h3>Self-hosted</h3>
+            <p>One Go binary, SQLite and FFmpeg. Docker deployment with persistent volumes and backup scripts.</p>
+          </article>
+        </div>
+      </section>
+
+      <section class="landing-panel" aria-labelledby="howHeading">
+        <h2 id="howHeading" class="landing-section-title">How it works</h2>
+        <ol class="landing-steps">
+          <li><strong>Upload</strong> a video or a PNG/JPEG/WebP image.</li>
+          <li><strong>Edit</strong> on the timeline or pick a quick operation.</li>
+          <li><strong>Render</strong> and follow the job progress.</li>
+          <li><strong>Download</strong> the finished MP4 or MP3.</li>
+        </ol>
       </section>
     </main>
-    <footer style="padding: 24px; text-align: center; color: var(--text-subtle);">
-      <small>© Motion</small>
-    </footer>
+
+    <footer class="landing-footer"><small>Motion — self-hosted video editing</small></footer>
   </body>
 </html>

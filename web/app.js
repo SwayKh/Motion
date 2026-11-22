@@ -24,7 +24,7 @@ function apiFetch(url, options = {}) {
   "use strict";
 
   const MAX_OPERATIONS = 20;
-  const ALLOWED_EXTENSIONS = [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg", ".mpg", ".3gp"];
+  const ALLOWED_EXTENSIONS = [".mp4", ".m4v", ".mov", ".mkv", ".webm", ".avi", ".mpeg", ".mpg", ".3gp", ".png", ".jpg", ".jpeg", ".webp"];
   const ACTIVE_STATUSES = ["queued", "processing", "cancel_requested"];
   const POLL_INTERVAL_MS = 1500;
   const OPERATION_DEFS = [
@@ -84,6 +84,7 @@ function apiFetch(url, options = {}) {
     uploadPercent: document.getElementById("uploadPercent"),
     deleteVideoBtn: document.getElementById("deleteVideoBtn"),
     openEditorWithVideoBtn: document.getElementById("openEditorWithVideoBtn"),
+    dropzoneLimits: document.getElementById("dropzoneLimits"),
     toastContainer: document.getElementById("toastContainer"),
   };
 
@@ -101,6 +102,9 @@ function apiFetch(url, options = {}) {
     verifying: false,
     currentUser: null,
     requireEmailVerification: false,
+    maxUploadBytes: 0,
+    maxDurationSeconds: 0,
+    libraryErrorShown: false,
   };
 
   function iconSvg(name) {
@@ -171,8 +175,20 @@ function apiFetch(url, options = {}) {
       if (!res.ok) return;
       const data = await res.json();
       state.requireEmailVerification = !!data.requireEmailVerification;
+      if (data.maxUploadBytes) state.maxUploadBytes = data.maxUploadBytes;
+      if (data.maxDurationSeconds) state.maxDurationSeconds = data.maxDurationSeconds;
       renderVerifyBanner(state.currentUser);
+      renderUploadLimits();
     } catch (e) {}
+  }
+
+  function renderUploadLimits() {
+    if (!els.dropzoneLimits) return;
+    const mb = state.maxUploadBytes ? Math.round(state.maxUploadBytes / (1024 * 1024)) : 150;
+    const minutes = state.maxDurationSeconds ? Math.round(state.maxDurationSeconds / 60) : 5;
+    els.dropzoneLimits.textContent =
+      "Video: MP4, MOV, MKV, WebM, AVI, M4V, MPEG, 3GP · Image: PNG, JPEG, WebP · " +
+      mb + " MB · video up to " + minutes + " min";
   }
 
   function renderVerifyBanner(user) {
@@ -184,6 +200,10 @@ function apiFetch(url, options = {}) {
   function setBackendState(value) {
     if (!els.backendStatus) return;
     els.backendStatus.dataset.state = value;
+    els.backendStatus.setAttribute(
+      "aria-label",
+      value === "online" ? "Backend online" : value === "offline" ? "Backend offline" : "Checking backend status"
+    );
   }
 
   async function checkBackend() {
@@ -211,6 +231,11 @@ function apiFetch(url, options = {}) {
   }
 
   function selectTool(def) {
+    const selected = state.videos.get(state.selectedId);
+    if (selected && selected.kind === "image") {
+      toast("Images can only be edited in the multitrack editor.", "warn");
+      return;
+    }
     state.activeTool = def.type;
     state.toolConfig = {};
     renderTools();
@@ -251,7 +276,16 @@ function apiFetch(url, options = {}) {
       const def = OPERATION_DEFS.find((d) => d.type === state.activeTool);
       if (!def) return;
       if (state.edits.length >= MAX_OPERATIONS) {
-        toast("Maximum 10 edits", "warn");
+        toast("Maximum " + MAX_OPERATIONS + " edits", "warn");
+        return;
+      }
+      const selected = state.videos.get(state.selectedId);
+      if (selected && selected.kind === "image") {
+        toast("Images can only be edited in the multitrack editor.", "warn");
+        return;
+      }
+      if (def.type !== "to_audio" && state.edits.some((e) => e.type === "to_audio")) {
+        toast("Extract audio must be the last edit; remove it before adding more.", "warn");
         return;
       }
       const edit = { id: Date.now().toString(), type: def.type, name: def.name };
@@ -308,6 +342,10 @@ function apiFetch(url, options = {}) {
       });
       item.querySelector('[data-act="up"]').addEventListener("click", () => {
         if (idx === 0) return;
+        if (state.edits[idx].type === "to_audio") {
+          toast("Extract audio must stay last.", "warn");
+          return;
+        }
         const tmp = state.edits[idx - 1];
         state.edits[idx - 1] = state.edits[idx];
         state.edits[idx] = tmp;
@@ -316,6 +354,10 @@ function apiFetch(url, options = {}) {
       });
       item.querySelector('[data-act="down"]').addEventListener("click", () => {
         if (idx === state.edits.length - 1) return;
+        if (state.edits[idx + 1].type === "to_audio") {
+          toast("Extract audio must stay last.", "warn");
+          return;
+        }
         const tmp = state.edits[idx + 1];
         state.edits[idx + 1] = state.edits[idx];
         state.edits[idx] = tmp;
@@ -329,6 +371,16 @@ function apiFetch(url, options = {}) {
   function updateProcessState() {
     if (!els.processBtn) return;
     const video = state.videos.get(state.selectedId);
+    if (video && video.kind === "image") {
+      els.processBtn.disabled = true;
+      if (els.processHint) els.processHint.textContent = "Images can be placed and animated in the multitrack editor.";
+      return;
+    }
+    if (video && hasActiveJobs()) {
+      els.processBtn.disabled = true;
+      if (els.processHint) els.processHint.textContent = "A job is already running for this video.";
+      return;
+    }
     if (!video || state.edits.length === 0) {
       els.processBtn.disabled = true;
       if (els.processHint) els.processHint.textContent = "Add at least one edit to process.";
@@ -341,14 +393,43 @@ function apiFetch(url, options = {}) {
   async function loadVideos() {
     try {
       const res = await apiFetch("/videos", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        if (!state.libraryErrorShown) {
+          state.libraryErrorShown = true;
+          toast("Could not load the video library", "error");
+        }
+        return false;
+      }
+      state.libraryErrorShown = false;
       const data = await res.json();
       state.videos.clear();
       for (const v of data) {
         state.videos.set(v.id, v);
       }
+      if (state.selectedId && !state.videos.has(state.selectedId)) {
+        state.selectedId = null;
+        state.edits = [];
+        state.history = [];
+        state.latestJob = null;
+        state.selectedJobId = null;
+        stopPolling();
+        if (els.videoSelectLabel) els.videoSelectLabel.textContent = "Choose or upload a video";
+        renderEdits();
+        updateProcessState();
+        renderPreview();
+        renderJob();
+        renderHistory();
+        updateVideoActions();
+      }
       renderVideoSelector();
-    } catch (e) {}
+      return true;
+    } catch (e) {
+      if (!state.libraryErrorShown) {
+        state.libraryErrorShown = true;
+        toast("Could not load the video library", "error");
+      }
+      return false;
+    }
   }
 
   function renderVideoSelector() {
@@ -364,7 +445,8 @@ function apiFetch(url, options = {}) {
       const btn = document.createElement("button");
       btn.className = "video-select-item" + (v.id === state.selectedId ? " is-active" : "");
       btn.type = "button";
-      btn.innerHTML = `<div class="video-select-name">${escapeHtml(v.name || v.id)}</div><div class="video-select-meta">${escapeHtml(v.status || "")}</div>`;
+      const kind = v.kind === "image" ? "image · " : "";
+      btn.innerHTML = `<div class="video-select-name">${escapeHtml(v.name || v.id)}</div><div class="video-select-meta">${escapeHtml(kind + (v.status || ""))}</div>`;
       btn.addEventListener("click", () => {
         selectVideo(v.id);
         if (els.videoSelectMenu) els.videoSelectMenu.classList.add("hidden");
@@ -375,6 +457,10 @@ function apiFetch(url, options = {}) {
   }
 
   function selectVideo(id) {
+    if (state.selectedId === id && state.videos.has(id)) {
+      updateVideoActions();
+      return;
+    }
     state.selectedId = id;
     const v = state.videos.get(id);
     if (els.videoSelectLabel) els.videoSelectLabel.textContent = v?.name || id;
@@ -445,12 +531,60 @@ function apiFetch(url, options = {}) {
       els.videoSelectBtn.setAttribute("aria-expanded", "false");
     }
   });
+  const videoSelector = els.videoSelectBtn ? els.videoSelectBtn.closest(".video-selector") : null;
+  if (videoSelector) {
+    // Listen on the whole selector: focus starts on the trigger button, and
+    // the menu is a sibling of it rather than an ancestor.
+    videoSelector.addEventListener("keydown", (event) => {
+      if (!["ArrowDown", "ArrowUp", "Home", "End"].includes(event.key)) return;
+      if (!els.videoSelectMenu || els.videoSelectMenu.classList.contains("hidden")) return;
+      const items = Array.from(els.videoSelectList.querySelectorAll(".video-select-item"));
+      if (items.length === 0) return;
+      event.preventDefault();
+      const index = items.indexOf(document.activeElement);
+      let next = 0;
+      if (event.key === "End") next = items.length - 1;
+      else if (event.key === "ArrowDown") next = index < 0 ? 0 : (index + 1) % items.length;
+      else if (event.key === "ArrowUp") next = index < 0 ? items.length - 1 : (index - 1 + items.length) % items.length;
+      items[next].focus();
+    });
+  }
 
+  // trapFocus keeps Tab inside an open dialog.
+  function trapFocus(modal) {
+    if (!modal) return;
+    modal.addEventListener("keydown", (event) => {
+      if (event.key !== "Tab") return;
+      const focusable = Array.from(
+        modal.querySelectorAll(
+          'button, [href], input, select, textarea, [tabindex]:not([tabindex="-1"])'
+        )
+      ).filter((el) => !el.disabled && el.offsetParent !== null);
+      if (focusable.length === 0) return;
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    });
+  }
+  trapFocus(els.uploadModal);
+  trapFocus(els.previewModal);
+
+  let uploadOpener = null;
   function openUpload() {
+    uploadOpener = document.activeElement;
     if (els.uploadModal) els.uploadModal.classList.remove("hidden");
+    if (els.browseBtn) els.browseBtn.focus();
   }
   function closeUpload() {
     if (els.uploadModal) els.uploadModal.classList.add("hidden");
+    if (uploadOpener && typeof uploadOpener.focus === "function") uploadOpener.focus();
+    uploadOpener = null;
   }
   if (els.uploadQuickBtn) els.uploadQuickBtn.addEventListener("click", openUpload);
   if (els.openUploadFromMenu) els.openUploadFromMenu.addEventListener("click", () => { if (els.videoSelectMenu) els.videoSelectMenu.classList.add("hidden"); openUpload(); });
@@ -461,9 +595,9 @@ function apiFetch(url, options = {}) {
   }
   if (els.refreshLibraryBtn) {
     els.refreshLibraryBtn.addEventListener("click", async () => {
-      await loadVideos();
+      const ok = await loadVideos();
       if (state.selectedId) await loadHistory(state.selectedId);
-      toast("Library refreshed", "success");
+      toast(ok ? "Library refreshed" : "Could not refresh the library", ok ? "success" : "error");
     });
   }
 
@@ -490,38 +624,69 @@ function apiFetch(url, options = {}) {
     return ALLOWED_EXTENSIONS.includes(name.slice(idx).toLowerCase());
   }
 
+  // uploadWithProgress uses XHR because fetch has no upload-progress events.
+  function uploadWithProgress(formData, onProgress) {
+    return new Promise((resolve, reject) => {
+      const xhr = new XMLHttpRequest();
+      xhr.open("POST", "/upload");
+      const csrf = getCsrfToken();
+      if (csrf) xhr.setRequestHeader("X-CSRF-Token", csrf);
+      xhr.upload.addEventListener("progress", (event) => {
+        if (event.lengthComputable) onProgress(event.loaded / event.total);
+      });
+      xhr.addEventListener("load", () => {
+        let data = {};
+        try {
+          data = JSON.parse(xhr.responseText || "{}");
+        } catch (e) {}
+        resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, data });
+      });
+      xhr.addEventListener("error", () => reject(new Error("network error")));
+      xhr.addEventListener("abort", () => reject(new Error("upload aborted")));
+      xhr.send(formData);
+    });
+  }
+
   async function uploadFile(file) {
     if (!file) return;
     if (!hasAllowedExtension(file.name)) {
-      toast("Unsupported file type. Use MP4, MOV, MKV, WebM, AVI, M4V, MPEG or 3GP.", "error");
+      toast("Unsupported file type. Use a video (MP4, MOV, MKV, WebM, AVI, M4V, MPEG, 3GP) or an image (PNG, JPEG, WebP).", "error");
       return;
     }
-    if (file.size > 150 * 1024 * 1024) {
-      toast("File too large (150 MB max)", "error");
+    const maxUpload = state.maxUploadBytes || 150 * 1024 * 1024;
+    if (file.size > maxUpload) {
+      toast("File too large (" + Math.round(maxUpload / (1024 * 1024)) + " MB max)", "error");
       return;
     }
+    const uploadBar = document.getElementById("uploadProgressBar");
     if (els.uploadProgress) {
       els.uploadProgress.classList.remove("hidden");
-      if (els.uploadProgressFill) els.uploadProgressFill.style.width = "10%";
-      if (els.uploadPercent) els.uploadPercent.textContent = "10%";
+      if (els.uploadProgressFill) els.uploadProgressFill.style.width = "0%";
+      if (els.uploadPercent) els.uploadPercent.textContent = "0%";
       if (els.uploadStatusText) els.uploadStatusText.textContent = "Uploading…";
+      if (uploadBar) uploadBar.setAttribute("aria-valuenow", "0");
     }
     const formData = new FormData();
     formData.append("video", file);
     try {
-      const res = await apiFetch("/upload", { method: "POST", body: formData });
+      const res = await uploadWithProgress(formData, (fraction) => {
+        const percent = Math.max(1, Math.min(99, Math.round(fraction * 100)));
+        if (els.uploadProgressFill) els.uploadProgressFill.style.width = percent + "%";
+        if (els.uploadPercent) els.uploadPercent.textContent = percent + "%";
+        if (uploadBar) uploadBar.setAttribute("aria-valuenow", String(percent));
+      });
       if (els.uploadProgress) {
         if (els.uploadProgressFill) els.uploadProgressFill.style.width = "100%";
         if (els.uploadPercent) els.uploadPercent.textContent = "100%";
         if (els.uploadStatusText) els.uploadStatusText.textContent = res.ok ? "Done" : "Failed";
+        if (uploadBar) uploadBar.setAttribute("aria-valuenow", "100");
       }
       if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        toast(err.error || "Upload failed", "error");
+        toast(res.data.error || "Upload failed", "error");
         setTimeout(() => els.uploadProgress?.classList.add("hidden"), 1200);
         return;
       }
-      const data = await res.json();
+      const data = res.data;
       await loadVideos();
       if (data.id) selectVideo(data.id);
       toast("Uploaded", "success");
@@ -529,6 +694,8 @@ function apiFetch(url, options = {}) {
     } catch (e) {
       toast("Upload failed", "error");
       setTimeout(() => els.uploadProgress?.classList.add("hidden"), 1200);
+    } finally {
+      if (els.fileInput) els.fileInput.value = "";
     }
   }
 
@@ -538,6 +705,10 @@ function apiFetch(url, options = {}) {
   function resolvePreviewSource() {
     const video = state.videos.get(state.selectedId);
     if (!video) return null;
+
+    if (video.kind === "image") {
+      return { url: `/videos/${encodeURIComponent(video.id)}/original`, type: "image" };
+    }
 
     if (state.previewMode === "output") {
       if (state.selectedJobId) {
@@ -556,6 +727,9 @@ function apiFetch(url, options = {}) {
   function previewMarkup(source) {
     if (source.type === "audio") {
       return `<audio src="${source.url}" controls playsinline></audio>`;
+    }
+    if (source.type === "image") {
+      return `<img src="${source.url}" alt="" />`;
     }
     return `<video src="${source.url}" controls playsinline></video>`;
   }
@@ -581,9 +755,14 @@ function apiFetch(url, options = {}) {
   }
 
   els.toggleBtns.forEach((btn) => {
+    btn.setAttribute("aria-pressed", btn.classList.contains("active") ? "true" : "false");
     btn.addEventListener("click", () => {
-      els.toggleBtns.forEach((b) => b.classList.remove("active"));
+      els.toggleBtns.forEach((b) => {
+        b.classList.remove("active");
+        b.setAttribute("aria-pressed", "false");
+      });
       btn.classList.add("active");
+      btn.setAttribute("aria-pressed", "true");
       state.previewMode = btn.dataset.previewMode;
       renderPreview();
       renderPreviewModal();
@@ -591,15 +770,46 @@ function apiFetch(url, options = {}) {
   });
 
   if (els.expandPreviewBtn) {
-    els.expandPreviewBtn.addEventListener("click", () => {
-      if (els.previewModal) {
-        els.previewModal.classList.remove("hidden");
-        renderPreviewModal();
-      }
-    });
+    els.expandPreviewBtn.addEventListener("click", openPreviewModal);
   }
-  if (els.closePreviewModal) els.closePreviewModal.addEventListener("click", () => els.previewModal?.classList.add("hidden"));
-  if (els.previewModalBackdrop) els.previewModalBackdrop.addEventListener("click", () => els.previewModal?.classList.add("hidden"));
+
+  // Escape closes whichever overlay is open and returns focus to its opener.
+  document.addEventListener("keydown", (event) => {
+    if (event.key !== "Escape") return;
+    if (els.uploadModal && !els.uploadModal.classList.contains("hidden")) {
+      closeUpload();
+      return;
+    }
+    if (els.previewModal && !els.previewModal.classList.contains("hidden")) {
+      closePreviewModal();
+      return;
+    }
+    if (els.videoSelectMenu && !els.videoSelectMenu.classList.contains("hidden")) {
+      els.videoSelectMenu.classList.add("hidden");
+      els.videoSelectBtn?.setAttribute("aria-expanded", "false");
+      els.videoSelectBtn?.focus();
+    }
+  });
+  let previewOpener = null;
+  function openPreviewModal() {
+    if (!els.previewModal) return;
+    previewOpener = document.activeElement;
+    els.previewModal.classList.remove("hidden");
+    renderPreviewModal();
+    if (els.closePreviewModal) els.closePreviewModal.focus();
+  }
+  function closePreviewModal() {
+    if (!els.previewModal) return;
+    els.previewModal.classList.add("hidden");
+    if (els.previewModalBody) {
+      els.previewModalBody.querySelectorAll("video,audio").forEach((el) => el.pause());
+      els.previewModalBody.innerHTML = "";
+    }
+    if (previewOpener && typeof previewOpener.focus === "function") previewOpener.focus();
+    previewOpener = null;
+  }
+  if (els.closePreviewModal) els.closePreviewModal.addEventListener("click", closePreviewModal);
+  if (els.previewModalBackdrop) els.previewModalBackdrop.addEventListener("click", closePreviewModal);
 
   function hasActiveJobs() {
     return state.history.some((j) => ACTIVE_STATUSES.includes(j.status));
@@ -636,6 +846,7 @@ function apiFetch(url, options = {}) {
       const res = await apiFetch(`/jobs?videoId=${encodeURIComponent(id)}`, { cache: "no-store" });
       if (!res.ok) return;
       const data = await res.json();
+      if (state.selectedId !== id) return; // a different video was selected
       state.history = Array.isArray(data) ? data : [];
       if (state.history.length > 0) {
         // Prefer the newest active job as the "latest" result; otherwise the
@@ -649,7 +860,9 @@ function apiFetch(url, options = {}) {
       }
       renderJob();
       renderHistory();
-      renderPreview();
+      updateProcessState();
+      // Polling must not replace the preview element (it would reset playback).
+      if (!options.poll) renderPreview();
       if (options.poll) return;
       if (hasActiveJobs()) startPolling();
     } catch (e) {}
@@ -673,6 +886,7 @@ function apiFetch(url, options = {}) {
   }
 
   async function deleteJob(id) {
+    if (!confirm("Delete this job and its output?")) return;
     try {
       const res = await apiFetch(`/api/jobs/${encodeURIComponent(id)}`, { method: "DELETE" });
       if (!res.ok) {
@@ -685,6 +899,7 @@ function apiFetch(url, options = {}) {
         await loadHistory(state.selectedId);
       }
       await loadVideos();
+      renderPreview();
     } catch (e) {
       toast("Could not delete job", "error");
     }
@@ -704,10 +919,27 @@ function apiFetch(url, options = {}) {
       els.historyBody.innerHTML = '<div class="results-empty">No history yet</div>';
       return;
     }
+    const statusLabels = {
+      queued: "Queued",
+      processing: "Processing",
+      cancel_requested: "Cancelling",
+      completed: "Completed",
+      failed: "Failed",
+      cancelled: "Cancelled",
+    };
     for (const job of state.history.slice(0, 10)) {
       const item = document.createElement("div");
       item.className = "history-item";
-      item.innerHTML = `<div class="history-top"><span class="history-status">${escapeHtml(job.status || "")}</span><span class="history-meta">${job.status === "completed" ? "Done" : ""}</span></div>`;
+      const statusLabel = statusLabels[job.status] || job.status || "";
+      const when = job.createdAt ? new Date(job.createdAt).toLocaleString() : "";
+      const edits = Array.isArray(job.operations) && job.operations.length ? " · " + job.operations.length + " edit(s)" : "";
+      item.innerHTML = `<div class="history-top"><span class="history-status">${escapeHtml(statusLabel)}</span><span class="history-meta">${escapeHtml(when + edits)}</span></div>`;
+      if (job.status === "failed" && job.error) {
+        const err = document.createElement("p");
+        err.className = "history-error";
+        err.textContent = job.error;
+        item.appendChild(err);
+      }
       const actions = document.createElement("div");
       actions.className = "history-actions";
       if (job.status === "completed" && job.hasOutput) {
@@ -755,13 +987,15 @@ function apiFetch(url, options = {}) {
     }
     if (job.status === "completed" && job.hasOutput) {
       els.jobBody.innerHTML = `<p class="results-empty">Ready</p><div class="result-actions"><button class="btn-primary" id="pvBtn" type="button">Preview result</button><button class="btn-secondary" id="dlBtn" type="button">Download</button></div>`;
-      document.getElementById("pvBtn")?.addEventListener("click", () => { selectJobPreview(job.id); if (els.previewModal) { els.previewModal.classList.remove("hidden"); renderPreviewModal(); } });
+      document.getElementById("pvBtn")?.addEventListener("click", () => { selectJobPreview(job.id); openPreviewModal(); });
       document.getElementById("dlBtn")?.addEventListener("click", () => downloadJob(job.id));
     } else if (job.status === "failed") {
       els.jobBody.innerHTML = `<p class="results-empty">Failed</p><p class="results-empty">${escapeHtml(job.error || "")}</p>`;
     } else if (ACTIVE_STATUSES.includes(job.status)) {
       const label = job.status === "processing" ? "Processing" : job.status === "queued" ? "Queued" : "Cancelling";
-      els.jobBody.innerHTML = `<p class="results-empty">${label}</p><div class="progress-track"><div class="progress-fill ${job.status === "processing" ? "" : "indeterminate"}" style="width:${Math.max(5, Math.min(100, job.progress || 0))}%"></div></div><div class="result-actions"><button class="btn-secondary" id="cancelJobBtn" type="button">Cancel</button></div>`;
+      const jobPct = Math.max(0, Math.min(100, job.progress || 0));
+      const barStyle = job.status === "processing" ? ` style="width:${Math.max(5, jobPct)}%"` : "";
+      els.jobBody.innerHTML = `<p class="results-empty">${label}</p><div class="progress-track" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${jobPct}"><div class="progress-fill ${job.status === "processing" ? "" : "indeterminate"}"${barStyle}></div></div><div class="result-actions"><button class="btn-secondary" id="cancelJobBtn" type="button">Cancel</button></div>`;
       document.getElementById("cancelJobBtn")?.addEventListener("click", () => cancelJob(job.id));
     } else {
       els.jobBody.innerHTML = '<p class="results-empty">Process your edits to see the result here.</p>';
@@ -851,15 +1085,6 @@ function apiFetch(url, options = {}) {
     });
   }
 
-  if (els.logoutBtnTop) {
-    els.logoutBtnTop.addEventListener("click", async () => {
-      try {
-        await apiFetch("/api/auth/logout", { method: "POST" });
-      } catch (e) {}
-      window.location.href = "/login.html";
-    });
-  }
-
   window.addEventListener("beforeunload", stopPolling);
 
   if (els.deleteVideoBtn) els.deleteVideoBtn.addEventListener("click", deleteSelectedVideo);
@@ -876,6 +1101,8 @@ function apiFetch(url, options = {}) {
   checkBackend();
   renderTools();
   renderEdits();
+  renderPreview();
+  renderHistory();
   loadVideos();
   setInterval(checkBackend, 30000);
 })();
