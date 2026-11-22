@@ -6,31 +6,8 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
 )
-
-type Video struct {
-	ID string
-
-	OriginalPath string
-	OriginalName string
-	OutputPath   string
-
-	Status   string
-	Progress float64
-
-	Operations string
-
-	Duration float64
-	Width    int
-	Height   int
-	FileSize int64
-
-	Error string
-
-	CreatedAt time.Time
-}
 
 type VideoStore struct {
 	db *sql.DB
@@ -60,7 +37,9 @@ const videoColumns = `
 	encrypted,
 	enc_key,
 	output_encrypted,
-	output_enc_key
+	output_enc_key,
+	COALESCE(media_kind, 'video'),
+	COALESCE(fps, 0)
 `
 
 type rowScanner interface {
@@ -84,6 +63,8 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 		encKey       sql.NullString
 		outEncrypted sql.NullInt64
 		outEncKey    sql.NullString
+		mediaKind    sql.NullString
+		fps          sql.NullFloat64
 	)
 
 	err := row.Scan(
@@ -105,6 +86,8 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 		&encKey,
 		&outEncrypted,
 		&outEncKey,
+		&mediaKind,
+		&fps,
 	)
 	if err != nil {
 		return nil, err
@@ -127,6 +110,11 @@ func scanVideo(row rowScanner) (*models.Video, error) {
 	v.EncKey = encKey.String
 	v.OutputEncrypted = outEncrypted.Int64 == 1
 	v.OutputEncKey = outEncKey.String
+	v.MediaKind = mediaKind.String
+	if v.MediaKind == "" {
+		v.MediaKind = models.MediaKindVideo
+	}
+	v.FrameRate = fps.Float64
 
 	return &v, nil
 }
@@ -135,6 +123,11 @@ func (s *VideoStore) Create(video *models.Video) error {
 	var userID interface{}
 	if video.UserID != nil {
 		userID = *video.UserID
+	}
+	mediaKind := video.MediaKind
+	if mediaKind == "" {
+		mediaKind = models.MediaKindVideo
+		video.MediaKind = mediaKind
 	}
 	_, err := s.db.Exec(`
 		INSERT INTO videos (
@@ -149,9 +142,11 @@ func (s *VideoStore) Create(video *models.Video) error {
 			width,
 			height,
 			encrypted,
-			enc_key
+			enc_key,
+			media_kind,
+			fps
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		video.ID,
 		userID,
@@ -165,6 +160,8 @@ func (s *VideoStore) Create(video *models.Video) error {
 		video.Height,
 		boolToInt(video.Encrypted),
 		nullText(video.EncKey),
+		mediaKind,
+		video.FrameRate,
 	)
 	if err != nil {
 		return fmt.Errorf("creating video %s: %w", video.ID, err)
@@ -183,7 +180,6 @@ func (s *VideoStore) Create(video *models.Video) error {
 }
 
 func (s *VideoStore) Get(id string) (*models.Video, error) {
-	logger.Info.Println("GET ID:", id)
 	row := s.db.QueryRow(`
 		SELECT `+videoColumns+`
 		FROM videos

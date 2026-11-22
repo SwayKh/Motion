@@ -20,7 +20,7 @@ func TestDeleteAndResetVideo(t *testing.T) {
 	if _, err := jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim job: %v", err)
 	}
-	if _, _, err := jobs.CompleteWithOutput(job.ID, "outputs/out1.mp4", false, ""); err != nil {
+	if _, _, err := jobs.CompleteWithOutput(job.ID, "outputs/out1.mp4", 4, false, ""); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 
@@ -61,7 +61,7 @@ func TestDeleteJobKeepsNewerOutput(t *testing.T) {
 	if _, err := jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim first job: %v", err)
 	}
-	if _, _, err := jobs.CompleteWithOutput(first.ID, "outputs/old.mp4", false, ""); err != nil {
+	if _, _, err := jobs.CompleteWithOutput(first.ID, "outputs/old.mp4", 4, false, ""); err != nil {
 		t.Fatalf("complete first job: %v", err)
 	}
 
@@ -72,7 +72,7 @@ func TestDeleteJobKeepsNewerOutput(t *testing.T) {
 	if _, err := jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim second job: %v", err)
 	}
-	if _, _, err := jobs.CompleteWithOutput(second.ID, "outputs/new.mp4", false, ""); err != nil {
+	if _, _, err := jobs.CompleteWithOutput(second.ID, "outputs/new.mp4", 4, false, ""); err != nil {
 		t.Fatalf("complete second job: %v", err)
 	}
 
@@ -101,7 +101,7 @@ func TestJobOutputEncryptionPersistsToVideo(t *testing.T) {
 	if _, err := jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim job: %v", err)
 	}
-	if _, _, err := jobs.CompleteWithOutput(job.ID, "outputs/enc.mp4", true, "wrapped-key"); err != nil {
+	if _, _, err := jobs.CompleteWithOutput(job.ID, "outputs/enc.mp4", 4, true, "wrapped-key"); err != nil {
 		t.Fatalf("complete encrypted job: %v", err)
 	}
 

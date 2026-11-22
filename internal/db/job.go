@@ -43,7 +43,8 @@ const jobColumns = `
 	finished_at,
 	cancel_requested_at,
 	COALESCE(encrypted, 0),
-	COALESCE(enc_key, '')
+	COALESCE(enc_key, ''),
+	COALESCE(output_size, 0)
 `
 
 func scanJob(row rowScanner) (*models.Job, error) {
@@ -55,6 +56,7 @@ func scanJob(row rowScanner) (*models.Job, error) {
 		cancelRequestedAt sql.NullTime
 		encrypted         sql.NullInt64
 		encKey            sql.NullString
+		outputSize        sql.NullInt64
 	)
 
 	err := row.Scan(
@@ -74,6 +76,7 @@ func scanJob(row rowScanner) (*models.Job, error) {
 		&cancelRequestedAt,
 		&encrypted,
 		&encKey,
+		&outputSize,
 	)
 	if err != nil {
 		return nil, err
@@ -86,6 +89,7 @@ func scanJob(row rowScanner) (*models.Job, error) {
 
 	job.Encrypted = encrypted.Int64 == 1
 	job.EncKey = encKey.String
+	job.OutputSize = outputSize.Int64
 
 	if startedAt.Valid {
 		value := startedAt.Time
@@ -387,6 +391,7 @@ func (s *JobStore) ClaimNext() (*models.Job, error) {
 			finished_at = NULL,
 			cancel_requested_at = NULL,
 			output_path = NULL,
+			output_size = 0,
 			encrypted = 0,
 			enc_key = NULL,
 			error = NULL
@@ -561,6 +566,7 @@ func (s *JobStore) MarkCancelled(id string) (*models.Job, bool, error) {
 			status = ?,
 			finished_at = CURRENT_TIMESTAMP,
 			output_path = NULL,
+			output_size = 0,
 			encrypted = 0,
 			enc_key = NULL,
 			error = NULL
@@ -572,12 +578,12 @@ func (s *JobStore) MarkCancelled(id string) (*models.Job, bool, error) {
 }
 
 func (s *JobStore) Complete(id, outputPath string) (*models.Job, bool, error) {
-	return s.CompleteWithOutput(id, outputPath, false, "")
+	return s.CompleteWithOutput(id, outputPath, 0, false, "")
 }
 
-// CompleteWithOutput marks a job complete and records whether its output file
-// is encrypted at rest.
-func (s *JobStore) CompleteWithOutput(id, outputPath string, encrypted bool, encKey string) (*models.Job, bool, error) {
+// CompleteWithOutput marks a job complete and records the output size and
+// whether its output file is encrypted at rest.
+func (s *JobStore) CompleteWithOutput(id, outputPath string, outputSize int64, encrypted bool, encKey string) (*models.Job, bool, error) {
 	return s.finishTransition(
 		id,
 		"completed",
@@ -587,6 +593,7 @@ func (s *JobStore) CompleteWithOutput(id, outputPath string, encrypted bool, enc
 			status = ?,
 			progress = 100,
 			output_path = ?,
+			output_size = ?,
 			encrypted = ?,
 			enc_key = ?,
 			error = NULL,
@@ -595,6 +602,7 @@ func (s *JobStore) CompleteWithOutput(id, outputPath string, encrypted bool, enc
 	`,
 		models.StatusCompleted,
 		outputPath,
+		outputSize,
 		boolToInt(encrypted),
 		nullText(encKey),
 		id,
@@ -612,6 +620,7 @@ func (s *JobStore) Fail(id, message string) (*models.Job, bool, error) {
 			status = ?,
 			error = ?,
 			output_path = NULL,
+			output_size = 0,
 			encrypted = 0,
 			enc_key = NULL,
 			finished_at = CURRENT_TIMESTAMP
@@ -637,6 +646,7 @@ func (s *JobStore) Requeue(id string) (*models.Job, bool, error) {
 			finished_at = NULL,
 			cancel_requested_at = NULL,
 			output_path = NULL,
+			output_size = 0,
 			encrypted = 0,
 			enc_key = NULL,
 			error = NULL

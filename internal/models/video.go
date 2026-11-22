@@ -16,6 +16,16 @@ const (
 	StatusFailed          = "failed"
 )
 
+// MediaKind distinguishes uploaded videos from still images. Both live in the
+// videos table so ownership, quotas and timeline asset resolution are shared.
+const (
+	MediaKindVideo = "video"
+	MediaKindImage = "image"
+)
+
+// IsImage reports whether the asset is a still image.
+func (v *Video) IsImage() bool { return v != nil && v.MediaKind == MediaKindImage }
+
 func IsActiveJobStatus(status string) bool {
 	switch status {
 	case StatusQueued, StatusProcessing, StatusCancelRequested:
@@ -53,6 +63,12 @@ type Video struct {
 	Width    int
 	Height   int
 
+	// MediaKind is "video" or "image". Images are still stored in the same
+	// table so ownership, quotas and the timeline asset resolver stay shared.
+	MediaKind string
+	// FrameRate is the source frame rate reported by FFprobe (0 for images).
+	FrameRate float64
+
 	Error string
 
 	// Encryption at rest. Encrypted/EncKey describe the original upload;
@@ -80,6 +96,7 @@ type Job struct {
 
 	OutputPath string
 	OutputType string
+	OutputSize int64
 
 	// Encryption at rest for the job output.
 	Encrypted bool

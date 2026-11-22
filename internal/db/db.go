@@ -61,6 +61,8 @@ func setup(db *sql.DB) error {
 		{version: 5, apply: migrateStorage},
 		{version: 6, apply: migrateEditProjects},
 		{version: 7, apply: migrateTimelineProjects},
+		{version: 8, apply: migrateMediaMetadata},
+		{version: 9, apply: migrateJobOutputSize},
 	}
 
 	for _, migration := range migrations {
