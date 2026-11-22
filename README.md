@@ -176,7 +176,7 @@ For package-level details, concurrency behavior, and lifecycle transitions, see 
 - A browser for the frontend.
 - Enough disk space for uploads, outputs, and the SQLite database.
 
-No Node.js, npm, external SQLite server, or C compiler is required by this project.
+No Node.js, npm, external SQLite server, or C compiler is required to run the application. Node/npm are only needed for the optional Playwright browser tests (see below).
 
 Verify the tools:
 
@@ -556,6 +556,18 @@ gofmt -l $(git ls-files '*.go')  # no files reported
 
 The API tests skip video-processing cases when FFmpeg/FFprobe are not installed. Unit tests for the database, job store, and validation do not need FFmpeg. See [docs/DEVELOPMENT.md](docs/DEVELOPMENT.md) for individual test commands.
 
+### Browser end-to-end tests
+
+The repository includes a Playwright/Chromium suite under `tests/e2e/`. It starts an isolated instance on port 18084 with temporary data directories, generates small FFmpeg fixtures, and removes everything when it finishes. It never touches the normal `data/`, `uploads/` or `outputs/`.
+
+```bash
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+The suite covers authentication, uploads (file input, drag-and-drop and throttled progress), quick processing, the timeline editor (pointer drag/trim/split/join/overlays/projects), rendering and downloads, error cases, responsive viewports and basic accessibility. See [PROJECT_BROWSER_TEST_REPORT.md](PROJECT_BROWSER_TEST_REPORT.md) for the latest results and remaining manual checks.
+
 Common issues:
 
 - **FFmpeg/FFprobe not found**: uploads return `500` because probing infrastructure is unavailable, and processing fails. Check `command -v ffmpeg ffprobe` and ensure both are on the `PATH` used to start the server. The app does not validate tools at startup.
@@ -565,7 +577,7 @@ Common issues:
 - **Processing failed**: read the job's `error` and the server logs. FFmpeg's compiled command and error output go to the server's stderr/stdout. Common causes are `volume` or `to_audio` on a source without audio, incompatible stream copy into MP4, or unsupported input codecs.
 - **Job appears stuck**: queued jobs wait for a free worker. Only `processing` and `cancel_requested` jobs are repaired on restart; queued jobs stay queued until a worker claims them. There is no retry endpoint for a failed job; submit a new processing request.
 - **SQLite permission or locking errors**: ensure the process can write `data/`, and avoid external writers holding long transactions. The app uses a single connection, WAL, and a 5-second busy timeout.
-- **Missing output (404)**: the output may never have completed, may have been removed, or may have been cleaned up. Cleanup requires the video and all of its jobs to be at least 24 hours old and runs hourly.
+- **Missing output (404)**: the output may never have completed, may have been removed, or may have been cleaned up. Cleanup requires the video and all of its jobs to be older than `RETENTION` and runs every `CLEANUP_INTERVAL`.
 - **Port conflict**: set `PORT` to a free port (default 8080). On Linux, `ss -ltnp | grep 8080` helps identify the process currently using it.
 - **Frontend loads but API calls fail**: start the server from the repository root so `./web` and the relative data directories resolve correctly. Check the browser console and the server log.
 - **Job history does not load**: the frontend treats job history as supplemental. If `/jobs` fails, the library still renders without history and recovers on the next successful load.
@@ -594,12 +606,12 @@ No license file is included in this repository; do not assume a license for redi
 
 These are potential improvements, **not implemented features**:
 
-- FFmpeg sandboxing, CPU/memory limits, and per-job timeouts.
-- More editing operations (rotate, resize, crop, format conversion, GIF, subtitles, overlays, transitions).
+- FFmpeg sandboxing and CPU/memory limits (a per-job timeout already exists via `JOB_TIMEOUT`).
+- More editing operations (rotate, resize, crop, format conversion, GIF, subtitle import, transitions).
 - Push-based progress (SSE/WebSocket) instead of polling.
 - More accurate progress for trimmed and speed-adjusted outputs.
 - Pagination and independent retention/cleanup for job history.
-- Expanded automated tests for cancellation races and frontend behavior.
+- More cancellation-race tests; the browser suite already covers the main frontend workflows.
 - API keys and alternate auth mechanisms.
 - Encrypting the SQLite database file itself.
 

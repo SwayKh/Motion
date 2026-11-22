@@ -48,12 +48,25 @@ Configuration is via environment variables loaded by `internal/config` (see `.en
 - upload/duration/resolution limits via `MAX_UPLOAD_BYTES`, `MAX_DURATION_SECONDS`, `MAX_WIDTH`, `MAX_HEIGHT`
 - quotas via `MAX_*` variables
 - cleanup via `RETENTION` and `CLEANUP_INTERVAL`
+- per-job FFmpeg deadline via `JOB_TIMEOUT` (default `30m`); a hung encoder fails the job instead of blocking a worker
 - optional encryption via `MOTION_ENCRYPTION_KEY`
-- email verification via `REQUIRE_EMAIL_VERIFICATION`; in development, `DEV_EMAIL_OUTBOX=true` (the default outside production) writes outgoing mail to `<MOTION_DATA_DIR>/outbox.log`
+- email verification via `REQUIRE_EMAIL_VERIFICATION`; set `DEV_EMAIL_OUTBOX=true` in development to write outgoing mail to `<MOTION_DATA_DIR>/outbox.log`
 
 Unset variables fall back to the defaults shown in `.env.example`. To override locally, export the variable or copy `.env.example` to `.env` and edit it.
 
 ## Running tests
+
+### Browser end-to-end tests
+
+`tests/e2e/` contains a Playwright/Chromium suite that exercises the real UI. It starts its own isolated server (port 18084, temporary data under `/tmp/opencode/motion-e2e` by default), generates FFmpeg fixtures, and cleans up on exit.
+
+```bash
+npm install
+npx playwright install chromium
+npm run test:e2e
+```
+
+Useful variants: `npm run test:e2e:headed`, `npm run test:e2e:ui`, `npm run test:e2e:report`. Run one engine with `npx playwright test --project=chromium` or `--project=firefox`. Failures keep screenshots and traces under `test-results/`. Override the port or data root with `MOTION_E2E_PORT` and `MOTION_E2E_DIR`. The suite does not use Docker and does not touch real application data. The suite currently runs Chromium and Firefox; WebKit could not be launched in this environment because its system libraries are missing. See `PROJECT_BROWSER_TEST_REPORT.md` for the latest run and known manual checks.
 
 Run everything:
 
@@ -109,11 +122,24 @@ The API integration helper `requireVideoTools` skips tests when `ffmpeg` or `ffp
 - graceful failure for a video without audio when adjusting volume or extracting audio
 - cleanup retention, active-job protection, stale-snapshot rechecks, filesystem/database failure behavior, and queue/cleanup races
 - volume factor boundaries at validation and service layers
+- job wall-clock timeout (`internal/job/timeout_test.go`)
+- FFprobe deadline enforcement (`internal/ffmpeg/ffprobe_test.go`)
+- quota concurrency under `-race`, in-flight reservations, and completed-output byte accounting (`internal/quota/quota_test.go`)
+- cleanup honours the configured retention window (`internal/job/cleanup_test.go`)
+- CSRF origin rejection for foreign unsafe requests (`internal/api/csrf_test.go`)
+- previews are not cached when encryption is enabled (`internal/api/preview_handlers_test.go`)
+- storage refuses to delete paths outside managed directories (`internal/storage/storage_test.go`)
+- drawtext option-injection regression (`internal/service/compose_text_test.go`)
+- image upload metadata (`kind: image`, dimensions, no duration/fps) and frame-rate capture for videos
+- image overlay compose rendering with a pixel assertion (`-loop 1` input)
+- output probing before a job is marked complete
+- verify/upload rate limiting (`internal/api/ratelimit_test.go`)
+- image assets are rejected by quick-processing operations
 - recovery of interrupted jobs
 - legacy job backfill
 - editing operations: `slice`, `remove_section`, `to_audio`, `add_audio`, `concat` (including a clip without audio), and `compose` (picture-in-picture + text overlays with pixel assertions, and a multi-clip join with audio), plus an encrypted upload/process/serve round trip
 - API feature tests: video and job deletion, edit-project CRUD, timeline-project CRUD/render, preview-asset endpoints, and the email-verification flow
-- timeline model tests: structure/asset validation, time math, and simple-vs-compose render-plan translation
+- timeline model tests: structure/asset validation, time math, simple-vs-compose render-plan translation, leading gaps, base-clip volume forcing compose, and overlay audio
 
 ### Recorded result
 
@@ -312,7 +338,7 @@ The process needs write access to `data/` for the database and its WAL sidecars.
 
 - Output routes return 404 unless the job/video is `completed` and has a non-empty output path.
 - The file may have been deleted externally or by cleanup.
-- Cleanup deletes terminal videos only when the video and every associated job are at least 24 hours old; it runs hourly. Active jobs and recently created or finished jobs keep the video alive.
+- Cleanup deletes terminal videos only when the video and every associated job are older than `RETENTION`; it runs every `CLEANUP_INTERVAL` and also removes the video's preview cache. Active jobs and recently created or finished jobs keep the video alive.
 - Check the filesystem and database after stopping the app:
 
 ```bash

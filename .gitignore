@@ -76,3 +76,9 @@ web/*.bak
 /MOTION_HANDOFF.md
 /TODO.txt
 /docs/audit-report.md
+
+
+# Playwright browser tests
+test-results/
+playwright-report/
+blob-report/
