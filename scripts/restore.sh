@@ -8,12 +8,15 @@
 #   ./scripts/restore.sh <backup-dir> [--host-dir DIR] [--force]
 #
 # Environment:
-#   MOTION_CONTAINER   docker container name (default: motion)
-#   MOTION_HOME        host-mode application directory (default: current dir)
+#   MOTION_CONTAINER      docker container name (default: motion)
+#   MOTION_COMPOSE_DIR    directory containing docker-compose.yml (default: current dir)
+#   MOTION_COMPOSE_SERVICE compose service name (default: motion)
+#   MOTION_HOME           host-mode application directory (default: current dir)
 #
 # The application is stopped before restoring and started again afterwards.
 # In host mode, existing non-empty data/uploads/outputs require --force.
 set -euo pipefail
+umask 077
 
 BACKUP_DIR="${1:?usage: restore.sh <backup-dir> [--host-dir DIR] [--force]}"
 shift || true
@@ -23,7 +26,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --host-dir) HOST_DIR="$2"; shift 2 ;;
     --force) FORCE=1; shift ;;
-    -h|--help) sed -n '2,22p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,23p' "$0"; exit 0 ;;
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -50,16 +53,54 @@ if [[ "$MODE" == "docker" ]]; then
     echo "restore: container '$CONTAINER' not found (set MOTION_CONTAINER)" >&2
     exit 1
   fi
+  IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER")"
+  COMPOSE_DIR="${MOTION_COMPOSE_DIR:-$PWD}"
+  COMPOSE_FILE=""
+  for name in docker-compose.yml compose.yaml compose.yml; do
+    if [[ -f "$COMPOSE_DIR/$name" ]]; then
+      COMPOSE_FILE="$COMPOSE_DIR/$name"
+      break
+    fi
+  done
+  SERVICE="${MOTION_COMPOSE_SERVICE:-motion}"
+
+  start_container() {
+    if [[ -n "$COMPOSE_FILE" ]]; then
+      ( cd "$COMPOSE_DIR" && docker compose -f "$COMPOSE_FILE" up -d "$SERVICE" ) >/dev/null 2>&1 && return 0
+    fi
+    docker start "$CONTAINER" >/dev/null 2>&1 || true
+  }
+
+  RESTORED=0
+  cleanup() {
+    if [[ "$RESTORED" -eq 0 ]]; then
+      echo "restore failed; starting the application again..." >&2
+      start_container
+    fi
+  }
+  trap cleanup EXIT
+
   echo "stopping $CONTAINER..."
   docker stop --time 20 "$CONTAINER" >/dev/null
 
   if [[ -f "$BACKUP_DIR/env" ]]; then
-    cp "$BACKUP_DIR/env" .env
-    chmod 600 .env
+    cp "$BACKUP_DIR/env" "$COMPOSE_DIR/.env"
+    chmod 600 "$COMPOSE_DIR/.env"
     echo "restored .env (contains MOTION_ENCRYPTION_KEY)"
   else
     echo "WARNING: backup has no env file; encrypted media will not be readable without the original key." >&2
   fi
+
+  # Clear the volumes before copying. docker cp alone leaves stale app.db-wal,
+  # app.db-shm and media files from the previous installation behind.
+  if [[ -n "$IMAGE" ]]; then
+    echo "clearing restored volumes..."
+    docker run --rm --volumes-from "$CONTAINER" --user 0:0 --entrypoint /bin/sh "$IMAGE" \
+      -c 'find /app/data /app/uploads /app/outputs -mindepth 1 -maxdepth 1 -exec rm -rf {} +' >/dev/null
+  else
+    echo "WARNING: could not determine the container image; stale files may remain." >&2
+  fi
+
   for dir in data uploads outputs; do
     [[ -d "$BACKUP_DIR/$dir" ]] || continue
     docker cp "$BACKUP_DIR/$dir/." "$CONTAINER:/app/$dir" >/dev/null
@@ -68,18 +109,25 @@ if [[ "$MODE" == "docker" ]]; then
   # docker cp preserves the host user's ownership. The app runs as `motion`,
   # so fix the volume ownership before starting it, otherwise SQLite/uploads
   # are not writable.
-  IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER")"
   if [[ -n "$IMAGE" ]]; then
     echo "fixing volume ownership..."
     docker run --rm --volumes-from "$CONTAINER" --user 0:0 --entrypoint /bin/sh "$IMAGE" \
       -c 'chown -R motion:motion /app/data /app/uploads /app/outputs' >/dev/null
   fi
 
-  echo "starting $CONTAINER..."
-  docker start "$CONTAINER" >/dev/null
+  if [[ -n "$COMPOSE_FILE" ]]; then
+    echo "recreating $SERVICE so the restored environment is loaded..."
+    ( cd "$COMPOSE_DIR" && docker compose -f "$COMPOSE_FILE" up -d --force-recreate "$SERVICE" ) >/dev/null
+  else
+    echo "WARNING: no compose file found in $COMPOSE_DIR; docker start does not reload .env." >&2
+    echo "WARNING: recreate the container manually if MOTION_ENCRYPTION_KEY changed." >&2
+    docker start "$CONTAINER" >/dev/null
+  fi
+
   echo "waiting for $CONTAINER to become healthy..."
-  for i in $(seq 1 60); do
+  for _ in $(seq 1 60); do
     if docker exec "$CONTAINER" wget -qO- http://localhost:8080/health >/dev/null 2>&1; then
+      RESTORED=1
       echo "restore complete; $CONTAINER is healthy."
       exit 0
     fi
@@ -100,6 +148,9 @@ else
         exit 1
       fi
     done
+  else
+    # Remove stale WAL/SHM and media so the restored snapshot is complete.
+    rm -rf "$HOST_DIR/data" "$HOST_DIR/uploads" "$HOST_DIR/outputs"
   fi
   if [[ -f "$BACKUP_DIR/env" ]]; then
     cp "$BACKUP_DIR/env" "$HOST_DIR/.env"
@@ -113,6 +164,7 @@ else
     mkdir -p "$HOST_DIR/$dir"
     cp -a "$BACKUP_DIR/$dir/." "$HOST_DIR/$dir/"
   done
+  chmod -R go-rwx "$HOST_DIR/data" "$HOST_DIR/uploads" "$HOST_DIR/outputs" 2>/dev/null || true
 fi
 
 echo "restore complete. Verify the health endpoint and open the app."

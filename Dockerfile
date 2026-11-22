@@ -10,8 +10,11 @@ RUN go mod download
 # Copy source
 COPY . .
 
-# Build
-RUN CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -ldflags="-s -w" -o motion .
+# Build for the target platform (including multi-arch buildx builds). Hardcoding
+# GOARCH=amd64 produced an amd64 binary inside arm64 images.
+ARG TARGETOS
+ARG TARGETARCH
+RUN CGO_ENABLED=0 GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-$(go env GOARCH)} go build -ldflags="-s -w" -o motion .
 
 # Runtime stage
 FROM debian:bookworm-slim
@@ -19,7 +22,7 @@ FROM debian:bookworm-slim
 ENV DEBIAN_FRONTEND=noninteractive
 
 RUN apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates ffmpeg wget && \
+    apt-get install -y --no-install-recommends ca-certificates ffmpeg fonts-dejavu-core sqlite3 wget && \
     rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
