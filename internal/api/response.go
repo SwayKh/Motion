@@ -28,6 +28,8 @@ type videoResponse struct {
 	HasOriginal bool      `json:"hasOriginal"`
 	HasOutput   bool      `json:"hasOutput"`
 	OutputType  string    `json:"outputType,omitempty"`
+	Kind        string    `json:"kind"`
+	FPS         float64   `json:"fps,omitempty"`
 }
 
 func toVideoResponse(video *models.Video) videoResponse {
@@ -53,6 +55,11 @@ func toVideoResponse(video *models.Video) videoResponse {
 		}
 	}
 
+	kind := video.MediaKind
+	if kind == "" {
+		kind = models.MediaKindVideo
+	}
+
 	return videoResponse{
 		ID:          video.ID,
 		Name:        name,
@@ -67,6 +74,8 @@ func toVideoResponse(video *models.Video) videoResponse {
 		HasOriginal: video.OriginalPath != "",
 		HasOutput:   video.Status == models.StatusCompleted && video.OutputPath != "",
 		OutputType:  outputType,
+		Kind:        kind,
+		FPS:         video.FrameRate,
 	}
 }
 

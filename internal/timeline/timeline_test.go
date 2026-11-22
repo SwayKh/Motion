@@ -2,6 +2,7 @@ package timeline
 
 import (
 	"encoding/json"
+	"math"
 	"strings"
 	"testing"
 )
@@ -28,8 +29,7 @@ func validProject() *Project {
 	}
 }
 
-// renderProject is a project whose single clip starts at the timeline origin,
-// which the renderer requires.
+// renderProject is a project whose single clip starts at the timeline origin.
 func renderProject() *Project {
 	return &Project{
 		Name: "Render", SchemaVersion: CurrentSchemaVersion,
@@ -486,11 +486,6 @@ func TestBuildRenderPlanRejections(t *testing.T) {
 			mutate:  func(p *Project) { p.Tracks = nil },
 			wantErr: "no visible video clip",
 		},
-		{
-			name:    "initial gap",
-			mutate:  func(p *Project) { p.Tracks[0].Clips[0].TimelineStart = 4 },
-			wantErr: "starts at the timeline origin",
-		},
 	}
 
 	for _, tt := range tests {
@@ -509,6 +504,87 @@ func TestBuildRenderPlanMissingAsset(t *testing.T) {
 	_, err := BuildRenderPlan(renderProject(), func(string) (Asset, bool) { return Asset{}, false })
 	if err == nil || !strings.Contains(err.Error(), "missing or not accessible") {
 		t.Fatalf("error = %v", err)
+	}
+}
+
+func TestBuildRenderPlanBaseVolumeForcesCompose(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, HasVideo: true, HasAudio: true}, true
+	}
+
+	p := renderProject()
+	p.Tracks[0].Clips[0].Volume = 0.5
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if len(plan.Request.Operations) != 1 || plan.Request.Operations[0].Type != "compose" {
+		t.Fatalf("operations = %+v, want a compose plan", plan.Request.Operations)
+	}
+	audio := plan.Request.Operations[0].Compose.Audio
+	if len(audio) != 1 || audio[0].Volume != 0.5 {
+		t.Fatalf("audio = %+v, want one segment at volume 0.5", audio)
+	}
+}
+
+func TestBuildRenderPlanAllowsLeadingGap(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, HasVideo: true, HasAudio: true}, true
+	}
+
+	p := renderProject()
+	p.Tracks[0].Clips[0].TimelineStart = 1
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if len(plan.Request.Operations) != 1 || plan.Request.Operations[0].Type != "compose" {
+		t.Fatalf("operations = %+v, want a compose plan", plan.Request.Operations)
+	}
+	compose := plan.Request.Operations[0].Compose
+	if compose.Layers[0].TimelineStart != "1" {
+		t.Fatalf("layer start = %q, want 1", compose.Layers[0].TimelineStart)
+	}
+	if len(compose.Audio) != 1 || compose.Audio[0].TimelineStart != "1" {
+		t.Fatalf("audio = %+v, want one segment starting at 1", compose.Audio)
+	}
+}
+
+func TestBuildRenderPlanIncludesOverlayAudio(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, HasVideo: true, HasAudio: true}, true
+	}
+
+	p := renderProject()
+	p.Tracks = append(p.Tracks, Track{
+		ID: "v2", Type: TrackVideo, Order: 1, Visible: true,
+		Clips: []Clip{{
+			ID: "pip", Kind: KindVideo, AssetID: "overlay", SourceIn: 0, SourceOut: 3,
+			TimelineStart: 1, Volume: 0.4, Opacity: 1, Scale: 0.3,
+		}},
+	})
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	compose := plan.Request.Operations[0].Compose
+	if len(compose.Audio) != 2 {
+		t.Fatalf("audio = %+v, want base + overlay", compose.Audio)
+	}
+	found := false
+	for _, seg := range compose.Audio {
+		if seg.VideoID == "overlay" {
+			found = true
+			if seg.Volume != 0.4 || seg.TimelineStart != "1" {
+				t.Fatalf("overlay audio = %+v", seg)
+			}
+		}
+	}
+	if !found {
+		t.Fatalf("overlay audio missing: %+v", compose.Audio)
 	}
 }
 
@@ -544,4 +620,78 @@ func hasCode(errs ValidationErrors, code string) bool {
 		}
 	}
 	return false
+}
+
+func TestValidateRejectsExtremeValues(t *testing.T) {
+	base := func() *Project { return renderProject() }
+
+	tests := []struct {
+		name   string
+		mutate func(*Project)
+		code   string
+	}{
+		{
+			name:   "huge scale",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].Scale = 1e9 },
+			code:   "invalid_scale",
+		},
+		{
+			name:   "huge start",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].TimelineStart = 1e9 },
+			code:   "start_too_large",
+		},
+		{
+			name:   "huge source range",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].SourceOut = 1e9 },
+			code:   "source_too_long",
+		},
+		{
+			name:   "non-finite volume",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].Volume = math.NaN() },
+			code:   "invalid_number",
+		},
+		{
+			name:   "position out of range",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].X = 1e9 },
+			code:   "position_out_of_range",
+		},
+		{
+			name:   "volume too large",
+			mutate: func(p *Project) { p.Tracks[0].Clips[0].Volume = 1e9 },
+			code:   "volume_too_large",
+		},
+		{
+			name: "project too long",
+			mutate: func(p *Project) {
+				p.Tracks[0].Clips[0].TimelineStart = MaxProjectSeconds - 10
+				p.Tracks[0].Clips[0].SourceOut = 100
+			},
+			code: "project_too_long",
+		},
+		{
+			name: "text too long",
+			mutate: func(p *Project) {
+				p.Tracks = append(p.Tracks, Track{
+					ID: "t1", Type: TrackText, Order: 1, Visible: true,
+					Clips: []Clip{{
+						ID: "text", Kind: KindText, SourceIn: 0, SourceOut: 1,
+						TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1,
+						Text: strings.Repeat("a", MaxTextLength+1),
+					}},
+				})
+			},
+			code: "text_too_long",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := base()
+			tt.mutate(p)
+			errs := ValidateStructure(p)
+			if !hasCode(errs, tt.code) {
+				t.Fatalf("errors = %v, want code %q", errs, tt.code)
+			}
+		})
+	}
 }

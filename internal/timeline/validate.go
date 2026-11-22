@@ -14,6 +14,20 @@ const (
 	// MaxClips bounds the total number of clips in a project.
 	MaxClips = 500
 
+	// MaxProjectSeconds bounds a rendered timeline. Without it a crafted
+	// project could ask FFmpeg to render for years.
+	MaxProjectSeconds = 2 * 60 * 60
+	// MaxClipSeconds bounds a single clip's source range.
+	MaxClipSeconds = 2 * 60 * 60
+	// MaxScale bounds overlay scaling.
+	MaxScale = 10
+	// MaxPosition bounds overlay X/Y in pixels.
+	MaxPosition = 100000
+	// MaxTextLength bounds a text overlay.
+	MaxTextLength = 2000
+	// MaxVolume bounds clip volume multipliers.
+	MaxVolume = 10
+
 	// epsilon absorbs floating point noise in time comparisons.
 	epsilon = 1e-6
 )
@@ -119,6 +133,12 @@ func ValidateStructure(p *Project) ValidationErrors {
 			Message: fmt.Sprintf("the project has more than %d clips", MaxClips),
 		})
 	}
+	if duration := ProjectDuration(p); duration > MaxProjectSeconds {
+		errs = append(errs, ValidationError{
+			Code:    "project_too_long",
+			Message: fmt.Sprintf("the timeline is longer than the %d hour limit", MaxProjectSeconds/3600),
+		})
+	}
 
 	return errs
 }
@@ -167,8 +187,26 @@ func validateClip(track *Track, clip Clip, where ValidationError) ValidationErro
 		))
 	}
 
+	if !isFinite(clip.TimelineStart) || !isFinite(clip.SourceIn) || !isFinite(clip.SourceOut) ||
+		!isFinite(clip.Volume) || !isFinite(clip.Opacity) || !isFinite(clip.X) ||
+		!isFinite(clip.Y) || !isFinite(clip.Scale) {
+		add("invalid_number", fmt.Sprintf("clip %q contains a non-finite value", clip.ID))
+		return errs
+	}
 	if clip.TimelineStart < -epsilon {
 		add("negative_start", fmt.Sprintf("clip %q starts before the timeline origin", clip.ID))
+	}
+	if clip.TimelineStart > MaxProjectSeconds {
+		add("start_too_large", fmt.Sprintf("clip %q starts beyond the %d hour limit", clip.ID, MaxProjectSeconds/3600))
+	}
+	if clip.SourceOut > MaxClipSeconds {
+		add("source_too_long", fmt.Sprintf("clip %q is longer than the %d hour limit", clip.ID, MaxClipSeconds/3600))
+	}
+	if math.Abs(clip.X) > MaxPosition || math.Abs(clip.Y) > MaxPosition {
+		add("position_out_of_range", fmt.Sprintf("clip %q position is out of range", clip.ID))
+	}
+	if clip.Volume > MaxVolume {
+		add("volume_too_large", fmt.Sprintf("clip %q volume is too large", clip.ID))
 	}
 	if clip.SourceOut <= clip.SourceIn+epsilon {
 		add("invalid_source_range", fmt.Sprintf("clip %q has an empty or inverted source range", clip.ID))
@@ -179,8 +217,8 @@ func validateClip(track *Track, clip Clip, where ValidationError) ValidationErro
 	if clip.Opacity < -epsilon || clip.Opacity > 1+epsilon {
 		add("invalid_opacity", fmt.Sprintf("clip %q opacity must be between 0 and 1", clip.ID))
 	}
-	if clip.Scale <= 0 {
-		add("invalid_scale", fmt.Sprintf("clip %q scale must be greater than 0", clip.ID))
+	if clip.Scale <= 0 || clip.Scale > MaxScale {
+		add("invalid_scale", fmt.Sprintf("clip %q scale must be between 0 and %d", clip.ID, MaxScale))
 	}
 
 	switch clip.Kind {
@@ -190,6 +228,9 @@ func validateClip(track *Track, clip Clip, where ValidationError) ValidationErro
 		}
 		if clip.AssetID != "" {
 			add("text_with_asset", fmt.Sprintf("text clip %q must not reference an asset", clip.ID))
+		}
+		if len([]rune(clip.Text)) > MaxTextLength {
+			add("text_too_long", fmt.Sprintf("text clip %q is longer than %d characters", clip.ID, MaxTextLength))
 		}
 	case KindVideo, KindAudio, KindImage:
 		if strings.TrimSpace(clip.AssetID) == "" {
@@ -312,4 +353,8 @@ func trackLabel(track *Track) string {
 // nearlyEqual reports whether two times are equal within epsilon.
 func nearlyEqual(a, b float64) bool {
 	return math.Abs(a-b) <= epsilon
+}
+
+func isFinite(value float64) bool {
+	return !math.IsNaN(value) && !math.IsInf(value, 0)
 }

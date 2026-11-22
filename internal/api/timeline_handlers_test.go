@@ -143,11 +143,16 @@ func TestRenderTimelineValidationErrors(t *testing.T) {
 	env := newTestEnv(t)
 	video := env.seedVideo(t, models.StatusUploaded)
 
-	// A gap before the first clip cannot be rendered yet.
+	// A gap before the first clip is now rendered by the compose path: the
+	// canvas stays black until the clip starts.
 	resp, body := doRequest(t, http.MethodPost, env.url("/api/timeline/render"),
 		fmt.Sprintf(`{"project": %s}`, timelineProjectBody("Gap", video.ID, 2, 0, 3)), "application/json")
-	if resp.StatusCode != http.StatusUnprocessableEntity {
+	if resp.StatusCode != http.StatusAccepted {
 		t.Fatalf("gap render status = %d, body=%s", resp.StatusCode, body)
+	}
+	gapJob := decodeJSON[jobResponse](t, body)
+	if len(gapJob.Operations) != 1 || gapJob.Operations[0].Type != "compose" {
+		t.Fatalf("gap render operations = %+v, want compose", gapJob.Operations)
 	}
 
 	// A missing asset is reported as a validation problem.

@@ -37,6 +37,13 @@ var allowedVideoExtensions = map[string]struct{}{
 	".3gp":  {},
 }
 
+var allowedImageExtensions = map[string]struct{}{
+	".png":  {},
+	".jpg":  {},
+	".jpeg": {},
+	".webp": {},
+}
+
 // concatFrameRate is the frame rate every clip is normalised to before the
 // concat demuxer joins them. A single fixed rate avoids timeline drift between
 // clips that were recorded at different rates.
@@ -111,9 +118,14 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 	if ext == "" {
 		return nil, invalidUploadError("file must have a file extension", nil)
 	}
-	if _, ok := allowedVideoExtensions[ext]; !ok {
+	mediaKind := models.MediaKindVideo
+	if _, ok := allowedVideoExtensions[ext]; ok {
+		mediaKind = models.MediaKindVideo
+	} else if _, ok := allowedImageExtensions[ext]; ok {
+		mediaKind = models.MediaKindImage
+	} else {
 		return nil, invalidUploadError(fmt.Sprintf(
-			"unsupported file type %s; use MP4, MOV, MKV, WebM, AVI, M4V, MPEG, or 3GP",
+			"unsupported file type %s; use a video (MP4, MOV, MKV, WebM, AVI, M4V, MPEG, 3GP) or an image (PNG, JPEG, WebP)",
 			ext,
 		), nil)
 	}
@@ -155,6 +167,16 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 	if written > maxBytes {
 		return nil, invalidUploadError(fmt.Sprintf("file exceeds the %d MB limit", maxBytes>>20), nil)
 	}
+	// Recheck quotas now that the real byte count is known: another upload may
+	// have filled the remaining space while this one was being written.
+	if s.quota != nil {
+		if err := s.quota.VerifyStorage(userID); err != nil {
+			if errors.Is(err, quota.ErrExceeded) {
+				return nil, invalidUploadError(err.Error(), err)
+			}
+			return nil, internalUploadError("failed to check upload quota", err)
+		}
+	}
 
 	raw, err := ffmpeg.NewProcessor(tmpPath).GetMetadata()
 	if err != nil {
@@ -175,10 +197,33 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 		return nil, invalidUploadError(fmt.Sprintf("video exceeds the %d minute limit", int(s.cfg.MaxDurationSeconds)/60), nil)
 	}
 	if meta.Width > 0 && (meta.Width > s.cfg.MaxWidth || meta.Height > s.cfg.MaxHeight) {
-		return nil, invalidUploadError(fmt.Sprintf("video exceeds the %dp limit", s.cfg.MaxHeight), nil)
+		return nil, invalidUploadError(fmt.Sprintf("media exceeds the %dp limit", s.cfg.MaxHeight), nil)
 	}
 	if meta.Width == 0 {
+		if mediaKind == models.MediaKindImage {
+			return nil, invalidUploadError("unable to read image dimensions", nil)
+		}
 		return nil, invalidUploadError("file does not contain a video stream", nil)
+	}
+
+	// The extension chooses the kind, but the probed container must agree:
+	// renaming a video to .png (or an image to .mp4) would otherwise create an
+	// asset the renderer cannot handle.
+	probedImage := isImageMetadata(meta)
+	if mediaKind == models.MediaKindImage && !probedImage {
+		return nil, invalidUploadError("file is not a supported image", nil)
+	}
+	if mediaKind == models.MediaKindVideo && probedImage {
+		return nil, invalidUploadError("file is an image; use PNG, JPEG or WebP", nil)
+	}
+
+	duration := meta.Duration
+	frameRate := meta.FrameRate
+	if mediaKind == models.MediaKindImage {
+		// A still image has no intrinsic duration; the timeline decides how long
+		// it is shown. Clear FFprobe's occasional placeholder values.
+		duration = 0
+		frameRate = 0
 	}
 
 	filename := id + ext
@@ -199,9 +244,12 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 		Status:   models.StatusUploaded,
 		Progress: 0,
 
-		Duration: meta.Duration,
+		Duration: duration,
 		Width:    meta.Width,
 		Height:   meta.Height,
+
+		MediaKind: mediaKind,
+		FrameRate: frameRate,
 
 		Encrypted: encrypted,
 		EncKey:    wrappedKey,
@@ -218,6 +266,20 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 	}
 
 	return video, nil
+}
+
+// isImageMetadata classifies the probed container. FFprobe reports still
+// images through the *_pipe demuxers (png_pipe, jpeg_pipe, webp_pipe).
+func isImageMetadata(meta *media.VideoMetadata) bool {
+	switch strings.ToLower(meta.Format) {
+	case "png_pipe", "jpeg_pipe", "webp_pipe", "image2":
+		return true
+	}
+	switch strings.ToLower(meta.VideoCodec) {
+	case "png", "webp":
+		return true
+	}
+	return false
 }
 
 func (s *VideoService) acquireUploadQuota(userID string, incomingBytes int64) (func(), error) {
@@ -313,8 +375,11 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 		return result, fmt.Errorf("source file is no longer available")
 	}
 
-	raw, err := ffmpeg.NewProcessor(srcPath).GetMetadata()
+	raw, err := ffmpeg.NewProcessor(srcPath).GetMetadataContext(ctx)
 	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return result, ctxErr
+		}
 		logger.Error.Printf("job=%s probing source metadata: %v", in.Job.ID, err)
 		return result, fmt.Errorf("unable to inspect the source video")
 	}
@@ -374,6 +439,10 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 		_ = os.Remove(tempPath)
 		return result, fmt.Errorf("video processing produced no output")
 	}
+	if err := validateProcessedOutput(ctx, tempPath, outputType); err != nil {
+		_ = os.Remove(tempPath)
+		return result, err
+	}
 
 	storedPath, encrypted, wrappedKey, err := st.EncryptOutput(tempPath, in.Job.ID+outputExt)
 	if err != nil {
@@ -386,6 +455,33 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 
 	logger.Info.Printf("job=%s completed output=%s", in.Job.ID, result.OutputPath)
 	return result, nil
+}
+
+// validateProcessedOutput probes the encoder result before it is stored. A
+// truncated or empty encode is rejected instead of being recorded as a
+// successful job.
+func validateProcessedOutput(ctx context.Context, path, outputType string) error {
+	raw, err := ffmpeg.NewProcessor(path).GetMetadataContext(ctx)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("video processing produced an unreadable output")
+	}
+	meta, err := media.ExtractMetaData(raw)
+	if err != nil {
+		return fmt.Errorf("video processing produced an unreadable output")
+	}
+	if outputType == "audio" {
+		if !meta.HasAudio {
+			return fmt.Errorf("video processing produced an output with no audio stream")
+		}
+		return nil
+	}
+	if meta.Width == 0 || meta.Height == 0 {
+		return fmt.Errorf("video processing produced an output with no video stream")
+	}
+	return nil
 }
 
 // processPipeline applies the standard single-source operations to the primary
@@ -438,7 +534,7 @@ func processPipeline(ctx context.Context, in ProcessInput, srcPath string, meta 
 			processor.ToAudio()
 			applied++
 		case "add_audio", "replace_audio":
-			audio, err := resolveAudioSource(in, op, meta.Duration)
+			audio, err := resolveAudioSource(ctx, in, op, meta.Duration)
 			if err != nil {
 				return err
 			}
@@ -481,7 +577,7 @@ type resolvedAudio struct {
 	trimEnd   float64
 }
 
-func resolveAudioSource(in ProcessInput, op models.Operation, sourceDuration float64) (resolvedAudio, error) {
+func resolveAudioSource(ctx context.Context, in ProcessInput, op models.Operation, sourceDuration float64) (resolvedAudio, error) {
 	if in.Resolve == nil {
 		return resolvedAudio{}, fmt.Errorf("audio source is not available")
 	}
@@ -494,7 +590,7 @@ func resolveAudioSource(in ProcessInput, op models.Operation, sourceDuration flo
 		return resolvedAudio{}, fmt.Errorf("audio source video is not available")
 	}
 
-	raw, err := ffmpeg.NewProcessor(path).GetMetadata()
+	raw, err := ffmpeg.NewProcessor(path).GetMetadataContext(ctx)
 	if err != nil {
 		cleanup()
 		return resolvedAudio{}, fmt.Errorf("unable to inspect the audio source")
@@ -587,7 +683,7 @@ func processConcat(ctx context.Context, in ProcessInput, srcPath string, meta *m
 			if err != nil {
 				return fmt.Errorf("clip %d is not available", i)
 			}
-			clipHasAudio = sourceHasAudio(clipPath)
+			clipHasAudio = sourceHasAudio(ctx, clipPath)
 		} else if clip.VideoID == "" && i > 0 {
 			// Empty VideoID always means the job's own source.
 			clipPath = srcPath
@@ -615,6 +711,7 @@ func processConcat(ctx context.Context, in ProcessInput, srcPath string, meta *m
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "concat", "-safe", "0",
+		"-protocol_whitelist", "file",
 		"-i", listPath,
 		"-c", "copy",
 		"-bsf:a", "aac_adtstoasc",
@@ -651,8 +748,8 @@ func concatDimensions(video *models.Video, meta *media.VideoMetadata) (int, int)
 	return width, height
 }
 
-func sourceHasAudio(path string) bool {
-	raw, err := ffmpeg.NewProcessor(path).GetMetadata()
+func sourceHasAudio(ctx context.Context, path string) bool {
+	raw, err := ffmpeg.NewProcessor(path).GetMetadataContext(ctx)
 	if err != nil {
 		return false
 	}
@@ -691,7 +788,7 @@ func normalizeClip(ctx context.Context, inputPath, outputPath, start, end string
 		duration = endSec
 	}
 
-	args = append(args, "-i", inputPath)
+	args = append(args, "-protocol_whitelist", "file", "-i", inputPath)
 	if duration > 0 {
 		args = append(args, "-t", formatSeconds(duration))
 	}
@@ -772,6 +869,21 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 		return fmt.Errorf("the timeline has no duration")
 	}
 
+	// Text layers are written to server-owned files and passed with textfile=.
+	// Inline drawtext values are impossible to escape reliably, and an injected
+	// option (fontfile=, textfile=) would let a project read local files.
+	textDir, err := os.MkdirTemp(in.Storage.TempDir(), "compose-text-*")
+	if err != nil {
+		if mkErr := os.MkdirAll(in.Storage.TempDir(), 0o700); mkErr != nil {
+			return fmt.Errorf("creating text scratch directory: %w", mkErr)
+		}
+		textDir, err = os.MkdirTemp(in.Storage.TempDir(), "compose-text-*")
+		if err != nil {
+			return fmt.Errorf("creating text scratch directory: %w", err)
+		}
+	}
+	defer os.RemoveAll(textDir)
+
 	inputs := &composeInputs{
 		byVideo: map[string]int{},
 		primary: in.Video.ID,
@@ -781,7 +893,7 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 	defer inputs.cleanup()
 
 	resolvePath := func(videoID string) (int, error) {
-		return inputs.index(in, videoID)
+		return inputs.index(ctx, in, videoID)
 	}
 
 	var filters []string
@@ -811,8 +923,12 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 		layerCount++
 
 		if layer.Kind == "text" {
+			textPath := filepath.Join(textDir, fmt.Sprintf("text-%d.txt", layerCount))
+			if err := os.WriteFile(textPath, []byte(layer.Text), 0o600); err != nil {
+				return fmt.Errorf("writing text overlay: %w", err)
+			}
 			filters = append(filters, fmt.Sprintf(
-				"[%s]%s[%s]", current, drawTextFilter(layer, start, end), next,
+				"[%s]%s[%s]", current, drawTextFilter(layer, start, end, textPath), next,
 			))
 			current = next
 			continue
@@ -824,8 +940,13 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 		}
 
 		var chain strings.Builder
-		fmt.Fprintf(&chain, "[%d:v]trim=start=%s:end=%s,setpts=PTS-STARTPTS",
-			idx, formatSeconds(mustTime(layer.SourceIn)), formatSeconds(mustTime(layer.SourceOut)))
+		if inputs.image(idx) {
+			fmt.Fprintf(&chain, "[%d:v]trim=duration=%s,setpts=PTS-STARTPTS",
+				idx, formatSeconds(end-start))
+		} else {
+			fmt.Fprintf(&chain, "[%d:v]trim=start=%s:end=%s,setpts=PTS-STARTPTS",
+				idx, formatSeconds(mustTime(layer.SourceIn)), formatSeconds(mustTime(layer.SourceOut)))
+		}
 		if layer.Base {
 			fmt.Fprintf(&chain, ",scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1",
 				width, height, width, height)
@@ -927,8 +1048,10 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 // owns the cleanup of any scratch copies it created.
 type composeInputs struct {
 	args       []string
+	count      int
 	byVideo    map[string]int
 	hasAud     map[int]bool
+	isImage    map[int]bool
 	cleanupFns []func()
 	primary    string
 	srcPath    string
@@ -943,7 +1066,7 @@ func (c *composeInputs) cleanup() {
 
 // index returns the FFmpeg input index for a referenced asset, registering the
 // input the first time it is seen.
-func (c *composeInputs) index(in ProcessInput, videoID string) (int, error) {
+func (c *composeInputs) index(ctx context.Context, in ProcessInput, videoID string) (int, error) {
 	key := videoID
 	if key == "" {
 		key = c.primary
@@ -954,6 +1077,7 @@ func (c *composeInputs) index(in ProcessInput, videoID string) (int, error) {
 
 	path := c.srcPath
 	hasAudio := c.meta.HasAudio
+	isImage := in.Video.IsImage()
 	cleanup := func() {}
 
 	if key != c.primary {
@@ -968,7 +1092,7 @@ func (c *composeInputs) index(in ProcessInput, videoID string) (int, error) {
 		if err != nil {
 			return 0, fmt.Errorf("a referenced clip is not available")
 		}
-		raw, err := ffmpeg.NewProcessor(path).GetMetadata()
+		raw, err := ffmpeg.NewProcessor(path).GetMetadataContext(ctx)
 		if err != nil {
 			cleanup()
 			return 0, fmt.Errorf("unable to inspect a referenced clip")
@@ -979,24 +1103,40 @@ func (c *composeInputs) index(in ProcessInput, videoID string) (int, error) {
 			return 0, fmt.Errorf("unable to inspect a referenced clip")
 		}
 		hasAudio = clipMeta.HasAudio
+		isImage = source.IsImage()
 	}
 
-	idx := len(c.args) / 2
-	c.args = append(c.args, "-i", path)
+	idx := c.count
+	c.count++
+	if isImage {
+		// A still image has no timeline of its own: loop it and let the layer's
+		// trim filter bound how long it is shown.
+		c.args = append(c.args, "-protocol_whitelist", "file", "-loop", "1", "-i", path)
+	} else {
+		c.args = append(c.args, "-protocol_whitelist", "file", "-i", path)
+	}
 	c.byVideo[key] = idx
 	if c.hasAud == nil {
 		c.hasAud = map[int]bool{}
 	}
+	if c.isImage == nil {
+		c.isImage = map[int]bool{}
+	}
 	c.hasAud[idx] = hasAudio
+	c.isImage[idx] = isImage
 	c.cleanupFns = append(c.cleanupFns, cleanup)
 	return idx, nil
 }
 
 func (c *composeInputs) hasAudio(idx int) bool { return c.hasAud[idx] }
 
-// drawTextFilter builds a drawtext filter for a text layer, escaping the text so
-// a stray quote or colon cannot break the filter graph.
-func drawTextFilter(layer models.ComposeLayer, start, end float64) string {
+func (c *composeInputs) image(idx int) bool { return c.isImage[idx] }
+
+// drawTextFilter builds a drawtext filter for a text layer. The text itself is
+// read from a server-owned file, so quotes, colons and percent signs in user
+// content cannot change the filter graph. expansion=none keeps drawtext from
+// interpreting %{...} sequences in the file.
+func drawTextFilter(layer models.ComposeLayer, start, end float64, textPath string) string {
 	fontSize := 36
 	if layer.Scale > 0 {
 		fontSize = int(36*layer.Scale + 0.5)
@@ -1004,10 +1144,13 @@ func drawTextFilter(layer models.ComposeLayer, start, end float64) string {
 	if fontSize < 12 {
 		fontSize = 12
 	}
+	if fontSize > 500 {
+		fontSize = 500
+	}
 	color := fmt.Sprintf("white@%s", formatSeconds(clamp01(layer.Opacity)))
 	return fmt.Sprintf(
-		"drawtext=text='%s':x=%s:y=%s:fontsize=%d:fontcolor=%s:enable='between(t,%s,%s)'",
-		escapeDrawText(layer.Text),
+		"drawtext=textfile='%s':expansion=none:x=%s:y=%s:fontsize=%d:fontcolor=%s:enable='between(t,%s,%s)'",
+		escapeFilterValue(textPath),
 		formatSeconds(layer.X),
 		formatSeconds(layer.Y),
 		fontSize,
@@ -1017,21 +1160,15 @@ func drawTextFilter(layer models.ComposeLayer, start, end float64) string {
 	)
 }
 
-// escapeDrawText escapes the characters that carry meaning inside an FFmpeg
-// filter argument.
-func escapeDrawText(text string) string {
+// escapeFilterValue escapes a server-generated path for use inside a
+// single-quoted filtergraph option.
+func escapeFilterValue(value string) string {
 	replacer := strings.NewReplacer(
 		`\`, `\\`,
-		`'`, `\'`,
+		`'`, `'\''`,
 		`:`, `\:`,
-		`%`, `\%`,
-		`,`, `\,`,
-		`[`, `\[`,
-		`]`, `\]`,
-		`;`, `\;`,
-		"\n", `\n`,
 	)
-	return replacer.Replace(text)
+	return replacer.Replace(value)
 }
 
 func clamp01(value float64) float64 {

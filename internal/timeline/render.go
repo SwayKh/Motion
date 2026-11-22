@@ -2,6 +2,7 @@ package timeline
 
 import (
 	"fmt"
+	"math"
 	"sort"
 	"strconv"
 
@@ -83,30 +84,39 @@ func BuildRenderPlan(p *Project, resolve AssetResolver) (RenderPlan, error) {
 		return RenderPlan{}, fmt.Errorf("the project has no visible video clip to render")
 	}
 	baseClips := visual[baseIndex].clips
-	if baseClips[0].TimelineStart > epsilon {
-		return RenderPlan{}, fmt.Errorf("the renderer needs a video clip that starts at the timeline origin")
-	}
 	if baseClips[0].AssetID == "" {
 		return RenderPlan{}, fmt.Errorf("the first video clip does not reference an asset")
 	}
 
 	primary := baseClips[0].AssetID
+	baseFPS := 0
 	if resolve != nil {
-		if _, ok := resolve(primary); !ok {
+		asset, ok := resolve(primary)
+		if !ok {
 			return RenderPlan{}, fmt.Errorf("the first video clip references an asset that is missing or not accessible")
 		}
+		if asset.FPS > 0 {
+			baseFPS = int(math.Round(asset.FPS))
+		}
+	}
+	if baseFPS < 1 || baseFPS > 120 {
+		baseFPS = 0
 	}
 
 	sort.SliceStable(audioClips, func(i, j int) bool {
 		return audioClips[i].TimelineStart < audioClips[j].TimelineStart
 	})
 
-	simple := len(visual) == 1 && baseContiguous(baseClips) && (len(baseClips) == 1 || len(audioClips) == 0)
+	simple := len(visual) == 1 &&
+		baseClips[0].TimelineStart <= epsilon &&
+		baseContiguous(baseClips) &&
+		baseMixIsDefault(baseClips) &&
+		(len(baseClips) == 1 || len(audioClips) == 0)
 	if simple {
 		return buildSimplePlan(p, baseClips, audioClips, primary, resolve)
 	}
 
-	plan, err := buildComposePlan(p, visual, baseIndex, audioClips, resolve)
+	plan, err := buildComposePlan(p, visual, baseIndex, audioClips, resolve, baseFPS)
 	if err != nil {
 		return RenderPlan{}, err
 	}
@@ -122,6 +132,18 @@ func BuildRenderPlan(p *Project, resolve AssetResolver) (RenderPlan, error) {
 func baseContiguous(clips []Clip) bool {
 	for i := 1; i < len(clips); i++ {
 		if !nearlyEqual(clips[i].TimelineStart, clips[i-1].TimelineEnd()) {
+			return false
+		}
+	}
+	return true
+}
+
+// baseMixIsDefault reports whether every background clip uses the default
+// volume and opacity. The simple slice/concat path cannot apply per-clip mixing,
+// so any deviation must go through the compose renderer.
+func baseMixIsDefault(clips []Clip) bool {
+	for _, c := range clips {
+		if math.Abs(c.Volume-DefaultVolume) > epsilon || math.Abs(c.Opacity-DefaultOpacity) > epsilon {
 			return false
 		}
 	}
@@ -181,11 +203,17 @@ func buildSimplePlan(p *Project, clips, audioClips []Clip, primary string, resol
 
 // buildComposePlan describes the whole timeline as an ordered stack of layers
 // plus an audio mix.
-func buildComposePlan(p *Project, visual []visualTrack, baseIndex int, audioClips []Clip, resolve AssetResolver) (*models.ComposePlan, error) {
+func buildComposePlan(p *Project, visual []visualTrack, baseIndex int, audioClips []Clip, resolve AssetResolver, baseFPS int) (*models.ComposePlan, error) {
+	fps := p.Render.FPS
+	if fps <= 0 {
+		// Fall back to the background clip's frame rate so a 24 fps source does
+		// not silently become 30 fps. The renderer clamps the value.
+		fps = baseFPS
+	}
 	plan := &models.ComposePlan{
 		Width:    p.Render.Width,
 		Height:   p.Render.Height,
-		FPS:      p.Render.FPS,
+		FPS:      fps,
 		Duration: formatSeconds(ProjectDuration(p)),
 	}
 
@@ -229,18 +257,25 @@ func buildComposePlan(p *Project, visual []visualTrack, baseIndex int, audioClip
 		}
 	}
 
-	// The background video keeps its own audio; overlay video is visual only.
-	for _, c := range visual[baseIndex].clips {
-		if c.Volume <= 0 || c.AssetID == "" {
+	// Every visible video clip contributes its own audio, including overlays:
+	// a picture-in-picture clip that carries sound is mixed at its clip volume.
+	// Set a clip's volume to 0 to keep it silent.
+	for i := range visual {
+		if visual[i].typ != TrackVideo {
 			continue
 		}
-		plan.Audio = append(plan.Audio, models.ComposeAudio{
-			VideoID:       c.AssetID,
-			SourceIn:      formatSeconds(c.SourceIn),
-			SourceOut:     formatSeconds(c.SourceOut),
-			TimelineStart: formatSeconds(c.TimelineStart),
-			Volume:        c.Volume,
-		})
+		for _, c := range visual[i].clips {
+			if c.Volume <= 0 || c.AssetID == "" {
+				continue
+			}
+			plan.Audio = append(plan.Audio, models.ComposeAudio{
+				VideoID:       c.AssetID,
+				SourceIn:      formatSeconds(c.SourceIn),
+				SourceOut:     formatSeconds(c.SourceOut),
+				TimelineStart: formatSeconds(c.TimelineStart),
+				Volume:        c.Volume,
+			})
+		}
 	}
 	for _, c := range audioClips {
 		if c.Volume <= 0 {

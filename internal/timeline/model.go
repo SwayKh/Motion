@@ -234,6 +234,7 @@ type Asset struct {
 	Duration float64
 	HasVideo bool
 	HasAudio bool
+	FPS      float64
 }
 
 // AssetResolver resolves an asset id to its metadata. It must return false for

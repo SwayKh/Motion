@@ -51,10 +51,11 @@ func (d *Deps) timelineAssetResolver(user *models.User) timeline.AssetResolver {
 		return timeline.Asset{
 			ID:       video.ID,
 			Duration: video.Duration,
-			HasVideo: video.OriginalPath != "",
+			HasVideo: !video.IsImage() && video.OriginalPath != "",
 			// Audio stream presence is verified by the renderer, which is the
 			// only place that can probe the file cheaply.
 			HasAudio: true,
+			FPS:      video.FrameRate,
 		}, true
 	}
 }
@@ -85,6 +86,16 @@ func CreateTimelineProjectHandler(d *Deps) http.HandlerFunc {
 
 		if errs := fatalErrors(timeline.ValidateStructure(project)); errs != nil {
 			writeTimelineValidationError(w, http.StatusBadRequest, errs)
+			return
+		}
+
+		existing, err := d.Timeline.List(user.ID)
+		if err != nil {
+			logger.Error.Printf("listing timeline projects for quota: %v", err)
+			writeError(w, http.StatusInternalServerError, "failed to save timeline")
+			return
+		}
+		if projectQuotaExceeded(w, len(existing)) {
 			return
 		}
 
