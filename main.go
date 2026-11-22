@@ -500,7 +500,11 @@ func purgePreviewCache(dir string) {
 		if entry.IsDir() {
 			continue
 		}
-		if err := os.Remove(filepath.Join(dir, entry.Name())); err == nil {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "strip_") && !strings.HasPrefix(name, "wave_") {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, name)); err == nil {
 			removed++
 		}
 	}
