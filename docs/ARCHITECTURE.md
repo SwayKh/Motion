@@ -46,7 +46,7 @@ This document describes the current implementation in the repository. It is inte
 4. `ensureDirectories()` creates the data directory and storage directories (upload/output/temp).
 5. `db.Open("<data>/app.db")` opens SQLite, sets WAL journaling, a 5-second busy timeout, foreign keys on, and a single database connection.
 6. Migrations are applied.
-7. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs)` creates a manager with the configured worker count.
+7. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)` creates a manager with the configured worker count and per-job deadline.
 8. `sweepTempFiles()` removes stale scratch files, then `manager.Recover()` repairs jobs left `processing` or `cancel_requested`.
 9. A signal-aware context listens for `SIGINT` and `SIGTERM`.
 10. `manager.Start(ctx)` launches workers; the cleanup and token-sweeper goroutines start.
@@ -57,7 +57,7 @@ The cleaner is not tied to the shutdown context. The process exits after `main` 
 
 ## Upload flow
 
-1. `POST /upload` wraps the body in `http.MaxBytesReader` at `MAX_UPLOAD_BYTES` and calls `ParseMultipartForm` with 32 MiB in-memory storage.
+1. `POST /upload` wraps the body in `http.MaxBytesReader` at `MAX_UPLOAD_BYTES` + 1 MiB of multipart overhead and calls `ParseMultipartForm` with 32 MiB in-memory storage. The route is rate-limited per client IP.
 2. The handler requires the form field `video` and reserves a per-user active-upload slot, rejecting with `429` when the quota is exceeded.
 3. `VideoService.Upload`:
    - Takes `filepath.Base` of the client filename.
@@ -252,7 +252,7 @@ Queued jobs are left alone and are claimed normally. Recovery does not reconcile
 
 Cleanup is best effort after the database commit: individual file errors are logged. Because rows are deleted before files, a database failure leaves both rows and files intact for a later attempt. A filesystem failure can leave orphaned files, but it does not leave database rows pointing at files that cleanup already removed.
 
-Expiration protects active jobs and recently created or finished job history. A just-queued, just-updated, or just-finished job keeps the video alive until it has been quiet for 24 hours. Uploaded, queued, processing, and cancel-requested videos are never selected. Jobs are not retained independently of their video, so job history disappears when the video expires.
+Expiration protects active jobs and recently created or finished job history. A just-queued, just-updated, or just-finished job keeps the video alive until it has been quiet for `RETENTION`. Uploaded, queued, processing, and cancel-requested videos are never selected. Jobs are not retained independently of their video, so job history disappears when the video expires.
 
 ### Cleanup race
 
@@ -334,6 +334,14 @@ Creates `edit_projects` (id, user_id, video_id, name, request JSON, timestamps) 
 
 Creates `timeline_projects` (id, user_id, name, project JSON, `revision`, timestamps) with a foreign key to `users`. The `revision` column backs optimistic concurrency: an update only applies when the caller's revision still matches, and otherwise returns a conflict. The legacy `edit_projects` table is left untouched.
 
+### Migration 8 — media metadata
+
+Adds `videos.media_kind` (`video`/`image`, default `video`) and `videos.fps` (source frame rate, default 0). Both are additive with defaults so existing uploads keep working; images are stored in the same table to share ownership, quotas and the timeline asset resolver.
+
+### Migration 9 — job output size
+
+Adds `jobs.output_size` (default 0). Completion records the encoded file size so per-user and global storage quotas include rendered outputs, not only source uploads.
+
 ## Timeline model and rendering
 
 The `internal/timeline` package owns the multitrack model and is deliberately
@@ -347,21 +355,23 @@ independent of FFmpeg so it can be unit tested without media:
 The renderer picks one of two shapes:
 
 - **Simple path** — one visible video track whose clips start at the origin and
-  are contiguous: one clip becomes a `slice`, several become a `concat`, and
-  audio clips become `add_audio` operations with offset and trim. This keeps the
-  proven single-source pipeline and avoids needless re-encoding.
-- **Compose path** — several video tracks (picture-in-picture), text overlays,
-  timeline gaps, or a multi-clip join that also carries audio: the plan is a
+  are contiguous, use the default volume/opacity, and carry no audio clips: one
+  clip becomes a `slice`, several become a `concat`. This keeps the proven
+  single-source pipeline and avoids needless re-encoding.
+- **Compose path** — several video tracks (picture-in-picture), image or text
+  overlays, timeline gaps (including a gap before the first clip), per-clip
+  volume/opacity, or a multi-clip join that also carries audio: the plan is a
   single `compose` operation (`models.ComposePlan`) listing the ordered visual
   layers and the audio mix. `service.processCompose` turns it into one FFmpeg
   `filter_complex` graph: a black canvas of the exact output length, each layer
   trimmed/shifted/scaled and composited with `overlay` (or `drawtext` for text),
-  and the audio segments delayed with `adelay` and summed with `amix`.
+  and the audio segments delayed with `adelay` and summed with `amix`. Visible
+  video clips contribute their own audio (including overlays) at clip volume;
+  image layers are looped inputs bounded by their timeline duration.
 
 The render handler queues an ordinary job through `CreateQueuedLimited`, so
 progress, cancellation and history reuse the existing machinery unchanged. A
-timeline that has no video clip starting at the origin returns an explicit `422`
-instead of producing wrong output.
+timeline that has no visible video clip returns an explicit `422`.
 
 The dedicated editor page (`web/editor.html` + `web/timeline.js` +
 `web/timeline.css` + `web/editor-page.js`) is vanilla JavaScript and reuses the
@@ -372,7 +382,10 @@ rendered output is authoritative.
 ## Preview assets
 
 `internal/media` generates derived media and `internal/preview` caches it under
-`MOTION_PREVIEW_DIR` (default `<DataDir>/previews`):
+`MOTION_PREVIEW_DIR` (default `<DataDir>/previews`). The directory is `0700`,
+files are `0600`, at most two generations run at once, and caching is disabled
+when encryption at rest is enabled (previews are derived plaintext, so they are
+generated per request instead of persisted):
 
 - `media/thumbnails.go` builds a single-row JPEG filmstrip with FFmpeg `tile`
   (`count = clamp(round(duration), 12, 48)`, tile height 72).

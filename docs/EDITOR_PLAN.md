@@ -364,9 +364,10 @@ Known deviations from the plan as written:
   unnecessary and invalidation happens on video delete.
 - The frontend shares state through the editor page's own model, not the old
   `app.js`↔`editor.js` bridge events (the old advanced editor was removed).
-- Overlay video audio is dropped; only the background track and explicit audio
-  clips are mixed. Image clips are composited as scaled video sources because
-  image uploads are not accepted.
+- Overlay video audio is mixed at clip volume; image uploads (PNG/JPEG/WebP) are
+  supported and image layers are rendered as looped inputs bounded by their
+  timeline duration. Images are still stored in the `videos` table (migration 8
+  adds `media_kind` and `fps`).
 
 ---
 

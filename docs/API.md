@@ -50,7 +50,9 @@ Returned by upload, video listing, and single-video lookup.
   "fileSize": 4550103,
   "createdAt": "2026-10-26T17:58:03Z",
   "hasOriginal": true,
-  "hasOutput": false
+  "hasOutput": false,
+  "kind": "video",
+  "fps": 24
 }
 ```
 
@@ -63,6 +65,8 @@ Returned by upload, video listing, and single-video lookup.
 | `duration` | number | Seconds from FFprobe |
 | `width`, `height` | number | Pixel dimensions from the first video stream |
 | `fileSize` | number | Bytes written for the original upload |
+| `kind` | string | `video` or `image`. Images are still assets with no intrinsic duration |
+| `fps` | number | Source frame rate from FFprobe; omitted for images and unknown rates |
 | `error` | string | Omitted when empty |
 | `createdAt` | string | RFC 3339 timestamp |
 | `hasOriginal` | boolean | True when the database has a non-empty original path; does not stat the file |
@@ -175,16 +179,18 @@ No error responses are produced by the handler.
 
 ## `POST /upload`
 
-Purpose: validate, store, probe, and persist a video upload.
+Purpose: validate, store, probe, and persist a video or image upload.
 
 Request:
 
 - Content type: `multipart/form-data`
-- Required file field: `video`
-- Maximum request body: `MAX_UPLOAD_BYTES` (default 150 MiB / `157,286,400` bytes)
-- Allowed lowercase/uppercase extensions: `.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.3gp`
-- The file must contain a video stream, last at most `MAX_DURATION_SECONDS` (default 300 s), and have width ≤ `MAX_WIDTH` (default 1920) and height ≤ `MAX_HEIGHT` (default 1080).
+- Required file field: `video` (the field name is historical; images use the same field)
+- Maximum request body: `MAX_UPLOAD_BYTES` (default 150 MiB / `157,286,400` bytes) plus 1 MiB of multipart overhead
+- Allowed video extensions: `.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.3gp`
+- Allowed image extensions: `.png`, `.jpg`, `.jpeg`, `.webp`
+- Videos must contain a video stream, last at most `MAX_DURATION_SECONDS` (default 300 s), and have width ≤ `MAX_WIDTH` (default 1920) and height ≤ `MAX_HEIGHT` (default 1080). Images must have readable dimensions within the same resolution limits.
 - Per-user quotas apply: active uploads, source-file count, stored bytes, and the free-disk guard.
+- Uploads are rate-limited per client IP (`RATE_LIMIT_UPLOAD`, default 30 per minute).
 
 Example:
 
@@ -200,7 +206,7 @@ Success `201 Created` with a [video response](#video-response), status `uploaded
 | `400` | `{"error":"..."}` | Missing/invalid `video` field, malformed multipart data, unsupported or missing extension, genuinely corrupt/unsupported media, duration/resolution/stream failure |
 | `401` | `{"error":"unauthorized"}` | No session |
 | `403` | `{"error":"verify your email address to continue"}` | Verification required and the account is unverified |
-| `413` | `{"error":"file exceeds the 150 MB limit"}` | HTTP body exceeds the limit |
+| `413` | `{"error":"file exceeds the N MB limit"}` | HTTP body exceeds `MAX_UPLOAD_BYTES` |
 | `429` | `{"error":"..."}` | Per-user upload/storage quota or rate limit exceeded |
 | `500` | `{"error":"failed to process upload"}` | The server could not save the file, FFprobe could not start, metadata parsing failed, or the database insert failed |
 | `405` | plain text | Method other than `POST` |
@@ -504,7 +510,7 @@ Session-cookie authentication with CSRF for state changes. Representative endpoi
 | `POST` | `/api/auth/password/change` | Change password (authenticated) | `200`; `400`; `401` |
 | `POST` | `/api/auth/password/reset/request` | Request reset email | always `200 {"status":"ok"}` (does not reveal account existence) |
 | `POST` | `/api/auth/password/reset` | Complete reset with token | `200`; `400` invalid/expired token |
-| `POST` | `/api/auth/verify` | Verify email with token | `200`; `400` missing/invalid/expired token |
+| `POST` | `/api/auth/verify` | Verify email with token | `200`; `400` missing/invalid/expired token; `429` rate-limited |
 | `POST` | `/api/auth/verify/resend` | Resend verification (authenticated) | `200`; `401`; `429` |
 | `GET` | `/api/auth/csrf` | Ensure a CSRF cookie is set | `200 {"status":"ok"}` |
 

@@ -10,7 +10,7 @@ The project is aimed at developers and hobbyists who want a small, readable exam
 
 ### Backend
 
-- Video upload through `multipart/form-data` with extension, size, duration, resolution, and media probing checks.
+- Video and image upload through `multipart/form-data` with extension, size, duration, resolution, and media probing checks.
 - Persistent video metadata and job history in SQLite.
 - A bounded job queue with configurable workers, claimed atomically from the database.
 - Ten processing operations: trim, speed, volume, flip, extract audio, keep/remove a time segment, join clips, and add/replace/mix audio tracks.
@@ -33,7 +33,7 @@ The project is aimed at developers and hobbyists who want a small, readable exam
 - Library/video selector with status and metadata.
 - Video/audio preview with switches between the original and processed output.
 - Tool-based editor to add/reorder/remove operations with inline configuration and validation.
-- Dedicated editor page (`/editor.html`) with a multitrack timeline: ruler and playhead, video thumbnail filmstrips and audio waveform strips, draggable clips with trim handles, split/join/duplicate/delete, range marking with remove/extract/keep (ripple), zoom and scroll, text overlays, add/remove tracks (including a second video track for picture-in-picture), keyboard shortcuts, and a render button wired to the normal job queue.
+- Dedicated editor page (`/editor.html`) with a multitrack timeline: ruler and playhead, video thumbnail filmstrips and audio waveform strips, draggable clips with trim handles, split/join/duplicate/delete, range marking with remove/extract/keep (ripple), zoom and scroll, text and image overlays, add/remove tracks (including a second video track for picture-in-picture), a preview seek bar, source-frame-rate stepping, keyboard shortcuts, and a render button wired to the normal job queue.
 - Saved edit projects: the reusable pipeline API (`/api/edit-projects`) is retained for compatibility; the multitrack editor supersedes it in the UI.
 - Saved timelines: multitrack projects saved to `timeline_projects` with debounced autosave and revision-checked saves.
 - Process/Export panel with progress, error details, cancellation, output preview, and download.
@@ -50,9 +50,10 @@ The project is aimed at developers and hobbyists who want a small, readable exam
 | Maximum duration | 300 seconds | `MAX_DURATION_SECONDS` | FFprobe metadata after upload |
 | Maximum resolution | width ≤ 1920 and height ≤ 1080 | `MAX_WIDTH`, `MAX_HEIGHT` | FFprobe metadata after upload |
 | Required stream | A video stream must be present | — | FFprobe metadata after upload |
-| Supported extensions | `.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.3gp` | — | Extension allowlist |
+| Supported video extensions | `.mp4`, `.m4v`, `.mov`, `.mkv`, `.webm`, `.avi`, `.mpeg`, `.mpg`, `.3gp` | — | Extension allowlist |
+| Supported image extensions | `.png`, `.jpg`, `.jpeg`, `.webp` | — | Extension allowlist |
 
-The extension check is not a codec guarantee. Files are also probed with FFprobe, and corrupt or non-media files are rejected. Because the size limit applies to the whole multipart request, a file very close to the limit can fail due to multipart overhead. Audio-only uploads are currently rejected by the video-stream check. Video-only uploads are accepted; `trim`, `speed`, `flip`, `slice`, `remove_section`, and `concat` work without audio, while `volume`, `to_audio`, `add_audio`, and `replace_audio` require audio and fail with an explicit missing-audio job error. Invalid media and other client mistakes return `400`; quota rejections return `429`; storage, probing-infrastructure, and database failures return `500`.
+The extension check is not a codec guarantee. Files are also probed with FFprobe, and corrupt or non-media files are rejected. Because the size limit applies to the whole multipart request, a file very close to the limit can fail due to multipart overhead. Audio-only uploads are currently rejected by the video-stream check. Video-only uploads are accepted; `trim`, `speed`, `flip`, `slice`, `remove_section`, and `concat` work without audio, while `volume`, `to_audio`, `add_audio`, and `replace_audio` require audio and fail with an explicit missing-audio job error. Images (PNG/JPEG/WebP) are stored as still assets, reported with `kind: "image"`, and can be placed on image tracks in the timeline editor; quick processing operations reject them. Invalid media and other client mistakes return `400`; quota and rate-limit rejections return `429`; storage, probing-infrastructure, and database failures return `500`.
 
 Per-user quotas are enforced in addition to the per-file limits: at most `MAX_ACTIVE_UPLOADS_PER_USER` concurrent uploads, `MAX_SOURCE_FILES_PER_USER` stored sources, `MAX_OUTPUTS_PER_USER` stored outputs, `MAX_STORED_BYTES_PER_USER` total bytes, and `MAX_CONCURRENT_JOBS_PER_USER` active jobs. A global cap (`MAX_GLOBAL_CONCURRENT_JOBS`) and a free-disk guard (`MIN_FREE_DISK_BYTES`) apply too; the disk check fails open if the filesystem cannot be queried.
 
@@ -70,7 +71,7 @@ Per-user quotas are enforced in addition to the per-file limits: at most `MAX_AC
 
 ### Not implemented
 
-The current code does **not** include API keys, cloud/object storage, signed upload URLs, GIF export, rotation, crop, resize, general format conversion (beyond MP4/MP3), subtitle handling, burn-in overlays, transitions, or WebSocket/SSE progress (polling is used). Encryption is opt-in and does not cover the SQLite database file itself.
+The current code does **not** include API keys, cloud/object storage, signed upload URLs, GIF export, rotation, crop, resize, general format conversion (beyond MP4/MP3), subtitle import, transitions, or WebSocket/SSE progress (polling is used). Encryption is opt-in and does not cover the SQLite database file itself.
 
 ## Screenshots
 
@@ -125,7 +126,7 @@ flowchart LR
     Workers -->|status + progress| DB
     Outputs -->|rename on success| API
     API -->|preview/download| Browser
-    Cleaner["Hourly cleaner"] -->|delete eligible videos and jobs after 24h| DB
+    Cleaner["Periodic cleaner"] -->|delete eligible videos and jobs after RETENTION| DB
 ```
 
 For package-level details, concurrency behavior, and lifecycle transitions, see [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
@@ -273,10 +274,11 @@ Configuration is via environment variables (loaded by `internal/config`). See `.
 | SMTP | disabled | `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | When unset, reset/verification emails are not sent. |
 | Require email verification | `false` | `REQUIRE_EMAIL_VERIFICATION` | When true, unverified accounts cannot upload or process. |
 | Verification token TTL | `24h` | `EMAIL_VERIFICATION_TTL` | |
-| Development outbox | true unless `APP_ENV=production` | `DEV_EMAIL_OUTBOX` | Writes outgoing mail to `<MOTION_DATA_DIR>/outbox.log`. Never enable in production. |
+| Development outbox | `false` | `DEV_EMAIL_OUTBOX` | Set `true` in development to write outgoing mail to `<MOTION_DATA_DIR>/outbox.log`. Never enable in production. |
 | Encryption master key | empty (disabled) | `MOTION_ENCRYPTION_KEY` | Base64 32 bytes (`openssl rand -base64 32`). Invalid keys fail startup. |
 | Retention age | `24h` | `RETENTION` | Minimum age before cleanup and temp sweep. |
 | Cleanup interval | `1h` | `CLEANUP_INTERVAL` | Also used for session/token sweeping. |
+| Job timeout | `30m` | `JOB_TIMEOUT` | A single FFmpeg job is killed after this long and marked failed. |
 | Maximum upload size | 150 MiB | `MAX_UPLOAD_BYTES` | |
 | Maximum duration | 300 seconds | `MAX_DURATION_SECONDS` | |
 | Maximum width/height | 1920 / 1080 | `MAX_WIDTH`, `MAX_HEIGHT` | |
@@ -323,7 +325,7 @@ Both commands require `MOTION_ENCRYPTION_KEY` and are safe to re-run; files alre
 8. While a job is queued or processing, click **Cancel job** (or the cancel action in job history). The worker discards partial output.
 9. When the job completes, use **Preview output** or **Download MP4/MP3**. The **Original** switch remains available.
 10. Job history lists earlier attempts for the selected video. Completed attempts can still be previewed or downloaded individually, and terminal jobs can be deleted.
-11. For timeline work, open the dedicated editor at `/editor.html` (or **Library → Editor**, or **Open with selected video**): add video/audio/text clips, drag clips to move and drag their edges to trim, split at the playhead, mark a range and remove/extract/keep it, add a text overlay, add extra video/audio tracks (a second video track gives you picture-in-picture — position it with X/Y/Scale), adjust volume/opacity/scale, then **Render timeline**. Timelines autosave to **Saved timelines**; the preview is approximate and the rendered file is authoritative.
+11. For timeline work, open the dedicated editor at `/editor.html` (or **Library → Editor**, or **Open with selected video**): add video/audio/text/image clips, drag clips to move and drag their edges to trim, split at the playhead, mark a range and remove/extract/keep it, add text or image overlays, add extra video/audio/image tracks (a second video track gives you picture-in-picture — position it with X/Y/Scale), adjust volume/opacity/scale, then **Render timeline**. Use the seek bar under the preview or the arrow keys (one source frame) to navigate. Timelines autosave to **Saved timelines**; the preview is approximate and the rendered file is authoritative.
 12. Use **Delete this video** to remove the selected video and all of its outputs.
 
 The UI labels the `uploaded` status as **Ready**. Completed outputs are `.mp4` unless the pipeline ends in **Extract audio**, in which case the output is `.mp3`. Joining clips produces a `.mp4`.
@@ -626,14 +628,19 @@ These are potential improvements, **not implemented features**:
 
 ### Build and run with Docker Compose
 ```bash
-docker compose up --build -d
-```
-
-The compose file attaches the container to the external `homelab` Docker network and does **not** publish a host port. A reverse proxy (Caddy) on that network reaches Motion at `http://motion:8080` and terminates TLS for the public hostname. Create the network first if it does not exist:
-
-```bash
+# one-time: the network shared with the reverse proxy
 docker network create homelab
+
+cp .env.example .env
+# edit .env: set BASE_URL, MOTION_ENCRYPTION_KEY (optional), and
+# TRUSTED_ORIGINS / TRUSTED_PROXIES when behind a proxy
+
+docker compose up --build -d
+docker compose ps
+docker compose logs -f motion
 ```
+
+The compose file attaches the container to the external `homelab` Docker network and does **not** publish a host port. A reverse proxy (Caddy) on that network reaches Motion at `http://motion:8080` and terminates TLS for the public hostname.
 
 To expose Motion directly instead, add a `ports: ["8080:8080"]` mapping (only if host port 8080 is free).
 
