@@ -45,6 +45,7 @@
   let currentPreviewClipId = null;
   let saveTimer = null;
   let saving = false;
+  let dirty = false;
   let pendingSave = false;
   let renderJobId = null;
   let renderPollTimer = null;
@@ -59,6 +60,7 @@
   const previewEmpty = $("previewEmpty");
   const timeReadout = $("timeReadout");
   const playBtn = $("playBtn");
+  const seekBar = $("seekBar");
   const inspectorEmpty = $("inspectorEmpty");
   const inspectorFields = $("inspectorFields");
   const inspectorMeta = $("inspectorMeta");
@@ -82,6 +84,9 @@
   const renderProgressFill = $("renderProgressFill");
   const renderOutput = $("renderOutput");
   const renderOutputVideo = $("renderOutputVideo");
+  const renderBtn = $("renderBtn");
+  const renderCancelBtn = $("renderCancelBtn");
+  const renderDownload = $("renderDownload");
   const assetSelect = $("assetSelect");
   const projectNameInput = $("projectNameInput");
   const projectList = $("projectList");
@@ -209,7 +214,15 @@
       if (!entry.ready || !entry.url) return null;
       return { kind: "wave", url: entry.url, duration: assetDuration(clip) || entry.duration };
     }
-    if (clip.kind === "video" || clip.kind === "image") {
+    if (clip.kind === "image") {
+      // Still images are shown directly; there is no filmstrip to generate.
+      return {
+        kind: "image",
+        url: "/api/videos/" + encodeURIComponent(clip.assetId) + "/original",
+        duration: 0,
+      };
+    }
+    if (clip.kind === "video") {
       const entry = thumbs.get(clip.assetId);
       if (!entry) {
         loadThumbnails(clip.assetId);
@@ -287,6 +300,13 @@
   // ---------- preview ----------
   function updateReadout() {
     timeReadout.textContent = formatClock(playhead, 1) + " / " + formatClock(totalDuration(), 1);
+    if (seekBar) {
+      const total = totalDuration();
+      seekBar.max = String(total > 0 ? total : 0);
+      if (document.activeElement !== seekBar) {
+        seekBar.value = String(Math.min(playhead, total > 0 ? total : 0));
+      }
+    }
   }
 
   function updatePlayBtn() {
@@ -295,6 +315,10 @@
 
   function preparePreviewClip(clip, t) {
     const target = Math.max(0, clip.sourceIn + (t - clip.timelineStart));
+    const clipVolume = Math.min(1, Math.max(0, clip.volume == null ? 1 : clip.volume));
+    video.volume = clipVolume;
+    video.muted = clipVolume <= 0;
+    video.style.opacity = String(clip.opacity == null ? 1 : clip.opacity);
     if (video.dataset.assetId !== clip.assetId) {
       video.dataset.assetId = clip.assetId;
       video.src = "/api/videos/" + encodeURIComponent(clip.assetId) + "/original";
@@ -317,6 +341,19 @@
     video.playbackRate = speed;
   }
 
+  // frameStep returns one frame of the clip under the playhead, falling back to
+  // the background clip and then to 30 fps. Used by the step buttons and arrows.
+  function frameStep() {
+    let clip = videoClipAt(playhead);
+    if (!clip) {
+      const base = firstVisibleVideoTrack();
+      clip = base && base.clips && base.clips.length ? base.clips[0] : null;
+    }
+    const asset = clip && clip.assetId ? assetMeta.get(clip.assetId) : null;
+    const fps = asset && asset.fps ? asset.fps : 30;
+    return 1 / fps;
+  }
+
   function seek(t) {
     const total = totalDuration();
     playhead = Math.max(0, Math.min(t, total > 0 ? total : 0));
@@ -330,11 +367,14 @@
     const clip = videoClipAt(t);
     if (!clip) {
       if (!video.paused) video.pause();
+      // Gaps render black in the final file; do not leave a stale frame.
+      video.style.visibility = "hidden";
       previewEmpty.classList.toggle("hidden", totalDuration() > 0);
       currentPreviewClipId = null;
       return;
     }
     previewEmpty.classList.add("hidden");
+    video.style.visibility = "visible";
     preparePreviewClip(clip, t);
     currentPreviewClipId = clip.id;
   }
@@ -344,11 +384,18 @@
     const renderH = project.render.height || 1080;
     const sx = previewFrame.clientWidth / renderW;
     const sy = previewFrame.clientHeight / renderH;
+    // The renderer scales overlays from their intrinsic pixel size
+    // (`scale=iw*s:ih*s`), not from the canvas, so mirror that here.
+    const asset = assetMeta.get(clip.assetId);
+    const srcW = asset && asset.width ? asset.width : renderW;
+    const srcH = asset && asset.height ? asset.height : renderH;
+    const scale = clip.scale == null ? 1 : clip.scale;
     return {
       left: (clip.x || 0) * sx,
       top: (clip.y || 0) * sy,
-      width: renderW * (clip.scale == null ? 1 : clip.scale) * sx,
-      scale: clip.scale == null ? 1 : clip.scale,
+      width: srcW * scale * sx,
+      height: srcH * scale * sy,
+      scale,
       renderW,
       sx,
     };
@@ -389,13 +436,18 @@
         }
 
         // Video / image overlay (picture-in-picture).
+        const isImageClip = clip.kind === "image";
         let el = overlayEls.get(clip.id);
         if (!el) {
-          el = document.createElement("video");
-          el.className = "preview-overlay media";
-          el.playsInline = true;
-          el.muted = true;
-          el.preload = "auto";
+          if (isImageClip) {
+            el = document.createElement("img");
+            el.className = "preview-overlay media image";
+          } else {
+            el = document.createElement("video");
+            el.className = "preview-overlay media";
+            el.playsInline = true;
+            el.preload = "auto";
+          }
           el.src = "/api/videos/" + encodeURIComponent(clip.assetId) + "/original";
           previewOverlays.appendChild(el);
           overlayEls.set(clip.id, el);
@@ -405,7 +457,11 @@
         el.style.top = geo.top + "px";
         el.style.width = geo.width + "px";
         el.style.opacity = String(opacity);
+        if (isImageClip) continue;
         const target = clip.sourceIn + (t - clip.timelineStart);
+        const clipVolume = Math.min(1, Math.max(0, clip.volume == null ? 1 : clip.volume));
+        el.muted = clipVolume <= 0;
+        el.volume = clipVolume;
         if (el.readyState >= 1 && Math.abs(el.currentTime - target) > (playing ? 0.3 : 0.05)) {
           try {
             el.currentTime = Math.max(0, target);
@@ -428,9 +484,46 @@
     }
   }
 
+  function stopAudio(id) {
+    const el = audioEls.get(id);
+    if (!el) return;
+    try {
+      el.pause();
+    } catch (e) {}
+    el.removeAttribute("src");
+    try {
+      el.load();
+    } catch (e) {}
+    audioEls.delete(id);
+  }
+
+  function stopAllAudio() {
+    for (const id of Array.from(audioEls.keys())) stopAudio(id);
+  }
+
+  function stopOverlay(id) {
+    const el = overlayEls.get(id);
+    if (el) {
+      el.remove();
+      overlayEls.delete(id);
+    }
+  }
+
+  function stopAllOverlays() {
+    for (const el of overlayEls.values()) el.remove();
+    overlayEls.clear();
+  }
+
   function syncAudio(t, isPlaying) {
     for (const track of project.tracks) {
-      if (track.type !== "audio" || track.muted) continue;
+      if (track.type !== "audio") continue;
+      if (track.muted) {
+        for (const clip of track.clips || []) {
+          const el = audioEls.get(clip.id);
+          if (el && !el.paused) el.pause();
+        }
+        continue;
+      }
       for (const clip of track.clips || []) {
         let el = audioEls.get(clip.id);
         if (!el) {
@@ -525,7 +618,8 @@
     } catch (e) {}
     syncAudio(playhead, false);
     for (const el of overlayEls.values()) {
-      if (!el.paused) el.pause();
+      // Text overlays are <div> elements and have no pause().
+      if (typeof el.pause === "function" && !el.paused) el.pause();
     }
     updatePlayBtn();
   }
@@ -546,6 +640,7 @@
 
   // ---------- persistence ----------
   function markDirty() {
+    dirty = true;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 1200);
   }
@@ -556,29 +651,43 @@
       return;
     }
     saving = true;
+    // Capture the project being saved: opening or creating another timeline
+    // while the request is in flight must not retarget the response.
+    const target = project;
     saveStatus.textContent = "Saving…";
     try {
       let res;
-      if (project.id) {
-        res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(project.id), {
+      if (target.id) {
+        res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(target.id), {
           method: "PUT",
-          body: project,
+          body: target,
         });
       } else {
-        res = await apiFetch("/api/timeline-projects", { method: "POST", body: project });
+        res = await apiFetch("/api/timeline-projects", { method: "POST", body: target });
       }
+      if (project !== target) return;
       const data = await res.json().catch(() => ({}));
       if (res.status === 409) {
         saveStatus.textContent = "Changed in another session — reload to continue";
         toast("This timeline was changed elsewhere", "error");
         return;
       }
+      if (res.status === 404 && target.id) {
+        // The project was deleted elsewhere; keep the work by creating a new
+        // one on the next save instead of failing forever.
+        target.id = null;
+        target.revision = 0;
+        saveStatus.textContent = "Saved as a new timeline";
+        markDirty();
+        return;
+      }
       if (!res.ok) {
         saveStatus.textContent = data.error || "Save failed";
         return;
       }
-      project.id = data.id || project.id;
-      project.revision = data.revision || project.revision;
+      target.id = data.id || target.id;
+      target.revision = data.revision || target.revision;
+      dirty = false;
       saveStatus.textContent = "Saved " + new Date().toLocaleTimeString();
       loadProjects();
     } catch (e) {
@@ -595,7 +704,10 @@
   async function loadProjects() {
     try {
       const res = await apiFetch("/api/timeline-projects", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        toast("Could not load saved timelines", "error");
+        return;
+      }
       const list = await res.json();
       renderProjectList(Array.isArray(list) ? list : []);
     } catch (e) {}
@@ -611,7 +723,10 @@
       return;
     }
     for (const p of list) {
-      const item = document.createElement("div");
+      const row = document.createElement("div");
+      row.className = "project-row";
+      const item = document.createElement("button");
+      item.type = "button";
       item.className = "project-item" + (p.id === project.id ? " active" : "");
       const name = document.createElement("span");
       name.textContent = p.name || "Untitled";
@@ -621,11 +736,41 @@
       item.appendChild(name);
       item.appendChild(meta);
       item.addEventListener("click", () => openProject(p.id));
-      projectList.appendChild(item);
+
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "project-delete";
+      del.title = "Delete this timeline";
+      del.setAttribute("aria-label", "Delete " + (p.name || "timeline"));
+      del.textContent = "×";
+      del.addEventListener("click", async (e) => {
+        e.stopPropagation();
+        if (!confirm("Delete “" + (p.name || "Untitled") + "”? This cannot be undone.")) return;
+        try {
+          const res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(p.id), { method: "DELETE" });
+          if (!res.ok) {
+            toast("Could not delete timeline", "error");
+            return;
+          }
+          toast("Timeline deleted", "success");
+          if (project.id === p.id) {
+            project.id = null;
+            project.revision = 0;
+          }
+          loadProjects();
+        } catch (err) {
+          toast("Could not delete timeline", "error");
+        }
+      });
+
+      row.appendChild(item);
+      row.appendChild(del);
+      projectList.appendChild(row);
     }
   }
 
   async function openProject(id) {
+    if (dirty) await saveNow();
     try {
       const res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(id), { cache: "no-store" });
       if (!res.ok) {
@@ -648,13 +793,13 @@
     projectNameInput.value = project.name || "";
     assetMeta = buildAssetMeta();
     applyRenderSettings();
+    resetRenderUI();
     currentPreviewClipId = null;
     video.removeAttribute("src");
     video.dataset.assetId = "";
     video.load();
-    audioEls.clear();
-    for (const el of overlayEls.values()) el.remove();
-    overlayEls.clear();
+    stopAllAudio();
+    stopAllOverlays();
     playhead = 0;
     timeline.setRange(null);
     timeline.select(null, null);
@@ -676,7 +821,10 @@
   async function loadVideos() {
     try {
       const res = await apiFetch("/api/videos", { cache: "no-store" });
-      if (!res.ok) return;
+      if (!res.ok) {
+        toast("Could not load media", "error");
+        return;
+      }
       const list = await res.json();
       videos = new Map();
       for (const v of list) videos.set(v.id, v);
@@ -689,7 +837,14 @@
   function buildAssetMeta() {
     const map = new Map();
     for (const [id, v] of videos) {
-      map.set(id, { name: v.name, duration: v.duration || 0, width: v.width, height: v.height });
+      map.set(id, {
+        name: v.name,
+        duration: v.duration || 0,
+        width: v.width,
+        height: v.height,
+        kind: v.kind || "video",
+        fps: v.fps || 0,
+      });
     }
     return map;
   }
@@ -700,14 +855,17 @@
     if (usable.length === 0) {
       const opt = document.createElement("option");
       opt.value = "";
-      opt.textContent = "No videos — upload one";
+      opt.textContent = "No media — upload a video or image";
       assetSelect.appendChild(opt);
       return;
     }
     for (const v of usable) {
       const opt = document.createElement("option");
       opt.value = v.id;
-      opt.textContent = v.name + (v.duration ? " · " + formatClock(v.duration, 0) : "");
+      const isImage = (v.kind || "video") === "image";
+      opt.textContent =
+        v.name +
+        (isImage ? " · image" : v.duration ? " · " + formatClock(v.duration, 0) : "");
       assetSelect.appendChild(opt);
     }
   }
@@ -723,9 +881,13 @@
       toast("Upload a video first", "warn");
       return;
     }
+    const asset = assetMeta.get(assetId);
+    if (asset && asset.kind === "image") {
+      toast("Choose a video, or use + Image for stills", "warn");
+      return;
+    }
     const target = trackIdArg ? trackById(trackIdArg) : null;
     const track = target && target.type === "video" ? target : trackOfType("video", true);
-    const asset = assetMeta.get(assetId);
     const duration = asset && asset.duration ? asset.duration : 5;
     const clip = makeClip("video", assetId, duration, trackEnd(track));
     track.clips.push(clip);
@@ -742,9 +904,13 @@
       toast("Upload a video first", "warn");
       return;
     }
+    const asset = assetMeta.get(assetId);
+    if (asset && asset.kind === "image") {
+      toast("An image has no audio; choose a video for audio clips", "warn");
+      return;
+    }
     const target = trackIdArg ? trackById(trackIdArg) : null;
     const track = target && target.type === "audio" ? target : trackOfType("audio", true);
-    const asset = assetMeta.get(assetId);
     const duration = asset && asset.duration ? asset.duration : 5;
     const clip = makeClip("audio", assetId, duration, trackEnd(track));
     track.clips.push(clip);
@@ -762,6 +928,31 @@
     track.clips.push(clip);
     timeline.select(clip.id, track.id);
     timeline.render();
+    refreshInspector();
+    renderOverlays(playhead);
+    markDirty();
+  }
+
+  // addImageClip places a still image on an image overlay track. The image has
+  // no intrinsic duration, so a five second clip is created and can be trimmed.
+  function addImageClip(trackIdArg, assetIdArg) {
+    const assetId = assetIdArg || assetSelect.value;
+    if (!assetId) {
+      toast("Upload an image first", "warn");
+      return;
+    }
+    const asset = assetMeta.get(assetId);
+    if (asset && asset.kind !== "image") {
+      toast("Choose an image in the media bar", "warn");
+      return;
+    }
+    const target = trackIdArg ? trackById(trackIdArg) : null;
+    const track = target && target.type === "image" ? target : trackOfType("image", true);
+    const clip = makeClip("image", assetId, 5, trackEnd(track));
+    track.clips.push(clip);
+    timeline.select(clip.id, track.id);
+    timeline.render();
+    seek(clip.timelineStart);
     refreshInspector();
     markDirty();
   }
@@ -798,12 +989,8 @@
       return;
     }
     for (const clip of track.clips || []) {
-      audioEls.delete(clip.id);
-      const el = overlayEls.get(clip.id);
-      if (el) {
-        el.remove();
-        overlayEls.delete(clip.id);
-      }
+      stopAudio(clip.id);
+      stopOverlay(clip.id);
     }
     project.tracks = project.tracks.filter((t) => t.id !== trackId);
     if (timeline.selectedTrackId === trackId) timeline.select(null, null);
@@ -820,6 +1007,7 @@
     if (track.type === "video") addVideoClip(undefined, trackId);
     else if (track.type === "audio") addAudioClip(trackId);
     else if (track.type === "text") addTextClip(trackId);
+    else if (track.type === "image") addImageClip(trackId);
     else toast("This track type is not supported yet", "warn");
   }
 
@@ -859,7 +1047,15 @@
     const found = findClipById(sel.clipId);
     if (!found) return;
     const copy = Object.assign({}, found.clip, { id: uid() });
-    copy.timelineStart = clipEnd(found.clip);
+    let start = clipEnd(found.clip);
+    const duration = clipDuration(copy);
+    const overlaps = (found.track.clips || []).some(
+      (c) => c.id !== found.clip.id && c.timelineStart < start + duration && c.timelineStart + clipDuration(c) > start
+    );
+    if (overlaps) {
+      start = (found.track.clips || []).reduce((m, c) => Math.max(m, c.timelineStart + clipDuration(c)), 0);
+    }
+    copy.timelineStart = start;
     found.track.clips.push(copy);
     timeline.select(copy.id, found.track.id);
     timeline.render();
@@ -876,12 +1072,8 @@
     const found = findClipById(sel.clipId);
     if (!found) return;
     found.track.clips = found.track.clips.filter((c) => c.id !== sel.clipId);
-    audioEls.delete(sel.clipId);
-    const el = overlayEls.get(sel.clipId);
-    if (el) {
-      el.remove();
-      overlayEls.delete(sel.clipId);
-    }
+    stopAudio(sel.clipId);
+    stopOverlay(sel.clipId);
     timeline.select(null, null);
     timeline.render();
     refreshInspector();
@@ -902,7 +1094,8 @@
   function mergeInto(a, b, track) {
     a.sourceOut = b.sourceOut;
     track.clips = track.clips.filter((c) => c.id !== b.id);
-    audioEls.delete(b.id);
+    stopAudio(b.id);
+    stopOverlay(b.id);
     timeline.selectedClipId = a.id;
     timeline.selectedTrackId = track.id;
   }
@@ -1019,13 +1212,20 @@
           right.timelineStart = round3(ripple ? r.start : r.end);
           out.push(right);
         }
-        audioEls.delete(clip.id);
+        stopAudio(clip.id);
+        stopOverlay(clip.id);
       }
       track.clips = out;
     }
     timeline.setRange(null);
     timeline.select(null, null);
+    const total = totalDuration();
+    if (playhead > total) playhead = total;
     timeline.render();
+    timeline.setPlayhead(playhead);
+    updateReadout();
+    seekPreview(playhead);
+    renderOverlays(playhead);
     refreshInspector();
     markDirty();
     toast(ripple ? "Range removed (rippled)" : "Range removed", "success");
@@ -1054,6 +1254,8 @@
       }
       track.clips = out;
     }
+    stopAllAudio();
+    stopAllOverlays();
     timeline.setRange(null);
     timeline.select(null, null);
     playhead = 0;
@@ -1087,11 +1289,15 @@
     inspectorFields.classList.remove("hidden");
     const isAudio = clip.kind === "audio";
     const isText = clip.kind === "text";
+    const isImage = clip.kind === "image";
+    // The background video is always fitted to the canvas, so X/Y/Scale do not
+    // apply to it. Volume and opacity do.
+    const isBaseClip = clip.kind === "video" && found.track === firstVisibleVideoTrack();
     fieldText.classList.toggle("hidden", !isText);
-    fieldVolume.classList.toggle("hidden", isText);
+    fieldVolume.classList.toggle("hidden", isText || isImage);
     fieldOpacity.classList.toggle("hidden", isAudio);
-    fieldGeometry.classList.toggle("hidden", isAudio);
-    fieldScale.classList.toggle("hidden", isAudio);
+    fieldGeometry.classList.toggle("hidden", isAudio || isBaseClip);
+    fieldScale.classList.toggle("hidden", isAudio || isBaseClip);
     if (isText) clipText.value = clip.text || "";
     clipVolume.value = clip.volume == null ? 1 : clip.volume;
     volumeValue.textContent = Math.round((clip.volume == null ? 1 : clip.volume) * 100) + "%";
@@ -1115,6 +1321,10 @@
       const found = selectedClip();
       if (found) {
         found.clip.text = clipText.value;
+        // Update the timeline label immediately; a full re-render on every
+        // keystroke would be wasteful and lose focus.
+        const label = document.querySelector(".tl-clip.selected .tl-clip-label");
+        if (label) label.textContent = found.clip.text || "Text";
         renderOverlays(playhead);
         markDirty();
       }
@@ -1126,6 +1336,10 @@
       if (!found) return;
       found.clip.volume = Number(clipVolume.value);
       volumeValue.textContent = Math.round(found.clip.volume * 100) + "%";
+      if (found.clip.kind === "video" && found.track === firstVisibleVideoTrack()) {
+        video.volume = Math.min(1, Math.max(0, found.clip.volume));
+        video.muted = found.clip.volume <= 0;
+      }
       markDirty();
     };
     clipVolume.addEventListener("input", volume);
@@ -1135,6 +1349,9 @@
       if (!found) return;
       found.clip.opacity = Number(clipOpacity.value);
       opacityValue.textContent = Math.round(found.clip.opacity * 100) + "%";
+      if (found.clip.kind === "video" && found.track === firstVisibleVideoTrack()) {
+        video.style.opacity = String(found.clip.opacity);
+      }
       markDirty();
       renderOverlays(playhead);
     };
@@ -1189,20 +1406,54 @@
     renderErrors.classList.remove("hidden");
   }
 
+  function resetRenderUI() {
+    clearTimeout(renderPollTimer);
+    renderPollTimer = null;
+    renderJobId = null;
+    renderOutput.classList.add("hidden");
+    renderOutputVideo.removeAttribute("src");
+    try {
+      renderOutputVideo.load();
+    } catch (e) {}
+    renderErrors.classList.add("hidden");
+    renderErrors.replaceChildren();
+    renderProgress.classList.add("hidden");
+    renderProgressFill.style.width = "0%";
+    renderStatus.textContent = "Not rendered yet.";
+    const btn = $("renderBtn");
+    if (btn) btn.disabled = false;
+    const cancel = $("renderCancelBtn");
+    if (cancel) cancel.classList.add("hidden");
+    const download = $("renderDownload");
+    if (download) download.classList.add("hidden");
+  }
+
+  function finishRender() {
+    const btn = $("renderBtn");
+    if (btn) btn.disabled = false;
+    const cancel = $("renderCancelBtn");
+    if (cancel) cancel.classList.add("hidden");
+  }
+
   async function renderTimeline() {
     pause();
     showValidation([]);
     project.render = readRenderSettings();
+    markDirty();
     renderStatus.textContent = "Queueing…";
     renderProgress.classList.remove("hidden");
     renderProgressFill.style.width = "0%";
     renderOutput.classList.add("hidden");
+    renderDownload.classList.add("hidden");
+    renderBtn.disabled = true;
+    renderCancelBtn.classList.remove("hidden");
     try {
       const res = await apiFetch("/api/timeline/render", { method: "POST", body: { project: project } });
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         renderStatus.textContent = data.error || "Render failed";
         showValidation(data.validationErrors);
+        finishRender();
         return;
       }
       renderJobId = data.id;
@@ -1210,6 +1461,7 @@
       pollRender();
     } catch (e) {
       renderStatus.textContent = "Render failed";
+      finishRender();
     }
   }
 
@@ -1220,23 +1472,40 @@
       try {
         const res = await apiFetch("/api/jobs/" + encodeURIComponent(renderJobId), { cache: "no-store" });
         if (!res.ok) {
+          if (res.status === 404 || res.status === 401) {
+            renderStatus.textContent = "Render job is no longer available.";
+            finishRender();
+            return;
+          }
           renderPollTimer = setTimeout(step, 2000);
           return;
         }
         const job = await res.json();
         const progress = Math.round(job.progress || 0);
-        renderStatus.textContent = "Rendering… " + progress + "%";
+        if (job.status === "queued") {
+          renderStatus.textContent = "Queued…";
+        } else if (job.status === "cancel_requested") {
+          renderStatus.textContent = "Cancelling…";
+        } else {
+          renderStatus.textContent = "Rendering… " + progress + "%";
+        }
         renderProgressFill.style.width = progress + "%";
+        renderProgress.setAttribute("aria-valuenow", String(progress));
         if (job.status === "completed") {
           renderStatus.textContent = "Render complete.";
           renderProgressFill.style.width = "100%";
+          renderProgress.setAttribute("aria-valuenow", "100");
           renderOutput.classList.remove("hidden");
           renderOutputVideo.src = "/api/jobs/" + encodeURIComponent(renderJobId) + "/output";
+          renderDownload.href = "/api/jobs/" + encodeURIComponent(renderJobId) + "/download";
+          renderDownload.classList.remove("hidden");
+          finishRender();
           toast("Render complete", "success");
           return;
         }
         if (job.status === "failed" || job.status === "cancelled") {
           renderStatus.textContent = job.error || "Render " + job.status;
+          finishRender();
           return;
         }
         renderPollTimer = setTimeout(step, 1500);
@@ -1263,11 +1532,19 @@
 
   async function checkBackend() {
     const dot = $("backendStatus");
+    const set = (value) => {
+      if (!dot) return;
+      dot.dataset.state = value;
+      dot.setAttribute(
+        "aria-label",
+        value === "online" ? "Backend online" : value === "offline" ? "Backend offline" : "Checking backend status"
+      );
+    };
     try {
       const res = await apiFetch("/health", { cache: "no-store" });
-      if (dot) dot.dataset.state = res.ok ? "online" : "offline";
+      set(res.ok ? "online" : "offline");
     } catch (e) {
-      if (dot) dot.dataset.state = "offline";
+      set("offline");
     }
   }
 
@@ -1293,8 +1570,10 @@
         toast("Could not send email", "error");
       }
     });
-    $("newProjectBtn").addEventListener("click", () => {
-      if (confirm("Start a new timeline? Unsaved changes are kept only in this browser session.")) resetProject();
+    $("newProjectBtn").addEventListener("click", async () => {
+      if (!confirm("Start a new timeline? The current one is saved automatically.")) return;
+      if (dirty) await saveNow();
+      resetProject();
     });
     $("saveBtn").addEventListener("click", saveNow);
     projectNameInput.addEventListener("input", () => {
@@ -1327,6 +1606,8 @@
           }
         }
         refreshInspector();
+        renderOverlays(playhead);
+        syncAudio(playhead, playing);
         markDirty();
       },
     });
@@ -1336,11 +1617,11 @@
     $("playBtn").addEventListener("click", togglePlay);
     $("stepBackBtn").addEventListener("click", () => {
       pause();
-      seek(playhead - 1 / 30);
+      seek(playhead - frameStep());
     });
     $("stepFwdBtn").addEventListener("click", () => {
       pause();
-      seek(playhead + 1 / 30);
+      seek(playhead + frameStep());
     });
     $("splitBtn").addEventListener("click", splitAtPlayhead);
     $("joinBtn").addEventListener("click", joinSelectedClip);
@@ -1355,8 +1636,16 @@
     $("addVideoClipBtn").addEventListener("click", () => addVideoClip());
     $("addAudioClipBtn").addEventListener("click", addAudioClip);
     $("addTextClipBtn").addEventListener("click", addTextClip);
+    $("addImageClipBtn").addEventListener("click", () => addImageClip());
     $("addVideoTrackBtn").addEventListener("click", () => addTrack("video"));
     $("addAudioTrackBtn").addEventListener("click", () => addTrack("audio"));
+    $("addImageTrackBtn").addEventListener("click", () => addTrack("image"));
+    if (seekBar) {
+      seekBar.addEventListener("input", () => {
+        pause();
+        seek(Number(seekBar.value) || 0);
+      });
+    }
     $("zoomInBtn").addEventListener("click", () => {
       timeline.zoomBy(1.25);
       updateZoomLabel();
@@ -1370,11 +1659,20 @@
       updateZoomLabel();
     });
     $("renderBtn").addEventListener("click", renderTimeline);
+    $("renderCancelBtn").addEventListener("click", async () => {
+      if (!renderJobId) return;
+      renderStatus.textContent = "Cancelling…";
+      try {
+        await apiFetch("/api/jobs/" + encodeURIComponent(renderJobId) + "/cancel", { method: "POST" });
+      } catch (e) {}
+    });
+    $("renderResolution").addEventListener("change", markDirty);
+    $("renderFps").addEventListener("change", markDirty);
     if (speedSelect) speedSelect.addEventListener("change", () => applySpeed(speedSelect.value));
     $("fullscreenBtn").addEventListener("click", toggleFullscreen);
 
     video.addEventListener("ended", () => {
-      if (playing) pause();
+      if (playing && playhead >= totalDuration() - 0.05) pause();
     });
     window.addEventListener("resize", () => renderOverlays(playhead));
     document.addEventListener("fullscreenchange", () => {
@@ -1404,16 +1702,19 @@
 
   function wireKeyboard() {
     document.addEventListener("keydown", (e) => {
-      if (isTypingTarget(e.target)) return;
       const mod = e.ctrlKey || e.metaKey;
+      // Saving works from inputs too; other shortcuts do not.
       if (mod && (e.key === "s" || e.key === "S")) {
         e.preventDefault();
         saveNow();
         return;
       }
+      if (isTypingTarget(e.target)) return;
       if (mod) return;
       switch (e.key) {
         case " ":
+          // Let Space activate a focused button or link instead of hijacking it.
+          if (e.target && (e.target.tagName === "BUTTON" || e.target.tagName === "A")) return;
           e.preventDefault();
           togglePlay();
           break;
@@ -1462,12 +1763,12 @@
         case "ArrowLeft":
           e.preventDefault();
           pause();
-          seek(playhead - 1 / 30);
+          seek(playhead - frameStep());
           break;
         case "ArrowRight":
           e.preventDefault();
           pause();
-          seek(playhead + 1 / 30);
+          seek(playhead + frameStep());
           break;
         case "Home":
           e.preventDefault();
@@ -1501,10 +1802,12 @@
       openProject(projectId);
       return;
     }
-    if (videoId && assetMeta.has(videoId)) {
-      project.name = (assetMeta.get(videoId) || {}).name || project.name;
+    if (videoId && assetMeta.has(videoId) && (!videos.get(videoId) || videos.get(videoId).hasOriginal !== false)) {
+      const asset = assetMeta.get(videoId) || {};
+      project.name = asset.name || project.name;
       projectNameInput.value = project.name;
-      addVideoClip(videoId);
+      if (asset.kind === "image") addImageClip(undefined, videoId);
+      else addVideoClip(videoId);
     }
   }
 
@@ -1516,6 +1819,8 @@
     wireKeyboard();
     projectNameInput.value = project.name;
     updateReadout();
+    seekPreview(0);
+    renderOverlays(0);
     updateRangeReadout();
     updateZoomLabel();
     applySpeed(speedSelect ? speedSelect.value : 1);

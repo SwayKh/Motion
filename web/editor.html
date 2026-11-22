@@ -52,11 +52,12 @@
         <span id="userInfo" class="user-info"></span>
         <a class="btn-text" href="/account.html">Account</a>
         <button class="btn-text" id="logoutBtnTop" type="button">Logout</button>
-        <div class="backend-dot" id="backendStatus" data-state="checking" title="Backend status"><span class="dot"></span></div>
+        <div class="backend-dot" id="backendStatus" data-state="checking" title="Backend status" role="status" aria-label="Checking backend status"><span class="dot"></span></div>
       </div>
     </header>
 
     <main class="editor-main">
+      <h1 class="sr-only">Motion timeline editor</h1>
       <section class="editor-stage" aria-label="Preview">
         <div class="verify-banner hidden" id="verifyBanner" role="status">
           <span>Verify your email address to render timelines.</span>
@@ -70,6 +71,7 @@
         </div>
 
         <div class="preview-transport">
+          <input class="preview-seek" id="seekBar" type="range" min="0" max="0" step="0.01" value="0" aria-label="Seek preview" />
           <button class="btn-secondary" id="playBtn" type="button">Play</button>
           <button class="btn-text" id="stepBackBtn" type="button" title="Step back one frame (←)">⟨ Frame</button>
           <button class="btn-text" id="stepFwdBtn" type="button" title="Step forward one frame (→)">Frame ⟩</button>
@@ -121,8 +123,10 @@
           <button class="btn-text" id="addVideoClipBtn" type="button">+ Video</button>
           <button class="btn-text" id="addAudioClipBtn" type="button">+ Audio</button>
           <button class="btn-text" id="addTextClipBtn" type="button">+ Text</button>
+          <button class="btn-text" id="addImageClipBtn" type="button" title="Add the selected image as an overlay clip">+ Image</button>
           <button class="btn-text" id="addVideoTrackBtn" type="button" title="Add an empty video track (for overlays / picture-in-picture)">+ Video track</button>
           <button class="btn-text" id="addAudioTrackBtn" type="button" title="Add an empty audio track">+ Audio track</button>
+          <button class="btn-text" id="addImageTrackBtn" type="button" title="Add an empty image overlay track">+ Image track</button>
           <span class="spacer"></span>
           <span class="tl-hint">Drag a clip to move it · drag its edges to trim · shift-drag the ruler to mark a range · use a track's + to add a clip to it</span>
         </div>
@@ -143,23 +147,23 @@
           <p class="inspector-meta" id="inspectorMeta"></p>
           <div id="inspectorFields" class="hidden">
             <div class="field" id="fieldText">
-              <span class="field-label">Text</span>
+              <label class="field-label" for="clipText">Text</label>
               <textarea class="input" id="clipText" rows="2"></textarea>
             </div>
             <div class="field" id="fieldVolume">
-              <span class="field-label">Volume <span id="volumeValue">100%</span></span>
+              <label class="field-label" for="clipVolume">Volume <span id="volumeValue">100%</span></label>
               <input class="input" id="clipVolume" type="range" min="0" max="2" step="0.05" value="1" />
             </div>
             <div class="field" id="fieldOpacity">
-              <span class="field-label">Opacity <span id="opacityValue">100%</span></span>
+              <label class="field-label" for="clipOpacity">Opacity <span id="opacityValue">100%</span></label>
               <input class="input" id="clipOpacity" type="range" min="0" max="1" step="0.05" value="1" />
             </div>
             <div class="input-row" id="fieldGeometry">
-              <label class="field"><span class="field-label">X (px)</span><input class="input" id="clipX" type="number" step="1" value="0" /></label>
-              <label class="field"><span class="field-label">Y (px)</span><input class="input" id="clipY" type="number" step="1" value="0" /></label>
+              <label class="field" for="clipX"><span class="field-label">X (px)</span><input class="input" id="clipX" type="number" step="1" value="0" /></label>
+              <label class="field" for="clipY"><span class="field-label">Y (px)</span><input class="input" id="clipY" type="number" step="1" value="0" /></label>
             </div>
             <div class="field" id="fieldScale">
-              <span class="field-label">Scale</span>
+              <label class="field-label" for="clipScale">Scale</label>
               <input class="input" id="clipScale" type="number" min="0.1" max="4" step="0.05" value="1" />
             </div>
           </div>
@@ -167,7 +171,7 @@
 
         <section class="panel" aria-labelledby="renderHeading">
           <h2 id="renderHeading">Render</h2>
-          <label class="field"><span class="field-label">Resolution</span>
+          <label class="field" for="renderResolution"><span class="field-label">Resolution</span>
             <select class="select" id="renderResolution">
               <option value="">Source</option>
               <option value="1920x1080">1920 × 1080</option>
@@ -176,7 +180,7 @@
               <option value="640x360">640 × 360</option>
             </select>
           </label>
-          <label class="field"><span class="field-label">Frame rate</span>
+          <label class="field" for="renderFps"><span class="field-label">Frame rate</span>
             <select class="select" id="renderFps">
               <option value="">Source</option>
               <option value="24">24 fps</option>
@@ -185,10 +189,12 @@
             </select>
           </label>
           <button class="btn-cta" id="renderBtn" type="button">Render timeline</button>
+          <button class="btn-text hidden" id="renderCancelBtn" type="button">Cancel render</button>
           <p class="render-status" id="renderStatus">Not rendered yet.</p>
-          <div class="render-progress hidden" id="renderProgress"><span id="renderProgressFill"></span></div>
+          <div class="render-progress hidden" id="renderProgress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0"><span id="renderProgressFill"></span></div>
           <div id="renderOutput" class="hidden" style="margin-top:10px">
             <video id="renderOutputVideo" controls playsinline style="width:100%;border-radius:8px"></video>
+            <a class="btn-text hidden" id="renderDownload" href="#" download>Download rendered file</a>
           </div>
           <ul class="validation-list hidden" id="renderErrors"></ul>
         </section>

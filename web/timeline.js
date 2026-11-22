@@ -28,7 +28,7 @@
     const m = Math.floor(t / 60);
     const s = t - m * 60;
     const str = decimals ? s.toFixed(decimals) : String(Math.floor(s)).padStart(2, "0");
-    return m + ":" + (decimals ? str.padStart(4 + decimals, "0") : str);
+    return m + ":" + (decimals ? str.padStart(3 + decimals, "0") : str);
   }
 
   function sortedTracks(project) {
@@ -231,9 +231,42 @@
       for (const side of ["start", "end"]) {
         const handle = document.createElement("div");
         handle.className = "tl-range-handle " + side;
+        handle.addEventListener("pointerdown", (e) => this.beginRangeHandle(e, side));
         el.appendChild(handle);
       }
       return el;
+    }
+
+    // beginRangeHandle lets the marked range be adjusted by dragging its
+    // handles. The range overlay itself stays pointer-transparent so clips
+    // underneath remain clickable.
+    beginRangeHandle(e, side) {
+      if (e.button !== undefined && e.button !== 0) return;
+      e.preventDefault();
+      e.stopPropagation();
+      if (!this.range) return;
+      this.bodyEl.setPointerCapture(e.pointerId);
+      const startX = e.clientX;
+      const orig = { start: this.range.start, end: this.range.end };
+      const move = (ev) => {
+        const dt = (ev.clientX - startX) / this.pps;
+        if (side === "start") {
+          this.range.start = Math.max(0, Math.min(orig.start + dt, this.range.end - 0.05));
+        } else {
+          this.range.end = Math.max(this.range.start + 0.05, Math.min(orig.end + dt, this.duration()));
+        }
+        this.render();
+      };
+      const up = () => {
+        this.bodyEl.removeEventListener("pointermove", move);
+        this.bodyEl.removeEventListener("pointerup", up);
+        this.bodyEl.removeEventListener("pointercancel", up);
+        this.render();
+        this.onRangeChange(this.getRange());
+      };
+      this.bodyEl.addEventListener("pointermove", move);
+      this.bodyEl.addEventListener("pointerup", up);
+      this.bodyEl.addEventListener("pointercancel", up);
     }
 
     renderTicks(ruler, dur) {
@@ -278,6 +311,7 @@
         muteBtn.type = "button";
         muteBtn.className = "tl-track-toggle" + (track.muted ? " off" : "");
         muteBtn.textContent = track.muted ? "Muted" : "Mute";
+        muteBtn.setAttribute("aria-pressed", track.muted ? "true" : "false");
         muteBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           track.muted = !track.muted;
@@ -290,6 +324,7 @@
         visBtn.type = "button";
         visBtn.className = "tl-track-toggle" + (track.visible === false ? " off" : "");
         visBtn.textContent = track.visible === false ? "Hidden" : "Visible";
+        visBtn.setAttribute("aria-pressed", track.visible === false ? "false" : "true");
         visBtn.addEventListener("click", (e) => {
           e.stopPropagation();
           track.visible = track.visible === false;
@@ -349,17 +384,35 @@
       if (invalid) el.classList.add("invalid");
       if (track.muted) el.classList.add("muted");
       el.title = this.assetName(clip) + " · " + formatClock(clip.timelineStart, 1) + " → " + formatClock(clipEnd(clip), 1);
+      el.tabIndex = 0;
+      el.setAttribute("role", "button");
+      el.setAttribute("aria-label", el.title + ". Press Enter to select.");
+      el.addEventListener("keydown", (e) => {
+        if (e.key !== "Enter" && e.key !== " ") return;
+        e.preventDefault();
+        e.stopPropagation();
+        this.selectedClipId = clip.id;
+        this.selectedTrackId = track.id;
+        this.onSelect({ clipId: clip.id, trackId: track.id });
+        this.render();
+      });
 
       const media = this.getClipMedia(clip);
-      if (media && media.url && media.duration > 0) {
+      if (media && media.url) {
         el.classList.add("has-media");
         const layer = document.createElement("div");
-        layer.className = "tl-clip-media " + (media.kind || "strip");
-        layer.style.backgroundImage = 'url("' + media.url + '")';
-        layer.style.backgroundSize = media.duration * this.pps + "px 100%";
-        layer.style.backgroundPositionX = -(clip.sourceIn || 0) * this.pps + "px";
-        layer.style.backgroundRepeat = "repeat-x";
-        el.appendChild(layer);
+        if (media.kind === "image") {
+          // A still image fills the clip; it has no source timeline to scrub.
+          layer.className = "tl-clip-media image";
+          layer.style.backgroundImage = 'url("' + media.url + '")';
+        } else if (media.duration > 0) {
+          layer.className = "tl-clip-media " + (media.kind || "strip");
+          layer.style.backgroundImage = 'url("' + media.url + '")';
+          layer.style.backgroundSize = media.duration * this.pps + "px 100%";
+          layer.style.backgroundPositionX = -(clip.sourceIn || 0) * this.pps + "px";
+          layer.style.backgroundRepeat = "repeat-x";
+        }
+        if (layer.className) el.appendChild(layer);
       }
 
       const label = document.createElement("span");
@@ -414,7 +467,13 @@
       if (ruler || lane) {
         if (trackId) this.selectedTrackId = trackId;
         const seekEl = ruler || lane;
+        // Measure before re-rendering: render() replaces the DOM nodes.
         const rect = seekEl.getBoundingClientRect();
+        if (this.selectedClipId) {
+          this.selectedClipId = null;
+          this.onSelect({ clipId: null, trackId: this.selectedTrackId });
+          this.render();
+        }
         if (e.shiftKey) {
           this.beginRange(e, rect);
         } else {
