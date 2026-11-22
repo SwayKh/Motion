@@ -3,6 +3,8 @@ package db
 import (
 	"database/sql"
 	"fmt"
+	"os"
+	"strings"
 
 	"github.com/SwayKh/Motion/internal/logger"
 
@@ -10,7 +12,14 @@ import (
 )
 
 func Open(path string) (*sql.DB, error) {
-	db, err := sql.Open("sqlite", path)
+	// Connection-local pragmas must be part of the DSN: the pool may close and
+	// recreate its single connection, which would otherwise silently lose
+	// foreign_keys/busy_timeout and break cascades under load.
+	dsn := path
+	if !strings.HasPrefix(path, "file:") && path != ":memory:" {
+		dsn = "file:" + path + "?_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("opening db: %w", err)
 	}
@@ -21,6 +30,13 @@ func Open(path string) (*sql.DB, error) {
 	if err := setup(db); err != nil {
 		db.Close()
 		return nil, err
+	}
+	// The database contains password hashes, emails and wrapped media keys.
+	// Keep it private even when the process inherited a permissive umask.
+	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
+		for _, suffix := range []string{"", "-wal", "-shm"} {
+			_ = os.Chmod(path+suffix, 0o600)
+		}
 	}
 	logger.Info.Printf("database opened path=%s", path)
 
@@ -33,6 +49,9 @@ type migration struct {
 }
 
 func setup(db *sql.DB) error {
+	// The DSN above configures these for every new connection. Running them
+	// once here as well makes the effective settings visible in tests and
+	// keeps older callers working.
 	pragmas := []string{
 		`PRAGMA journal_mode=WAL;`,
 		`PRAGMA busy_timeout=5000;`,

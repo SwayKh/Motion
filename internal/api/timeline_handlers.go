@@ -11,6 +11,7 @@ import (
 	"github.com/SwayKh/Motion/internal/job"
 	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/quota"
 	"github.com/SwayKh/Motion/internal/timeline"
 )
 
@@ -89,13 +90,13 @@ func CreateTimelineProjectHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		existing, err := d.Timeline.List(user.ID)
+		count, err := d.Timeline.Count(user.ID)
 		if err != nil {
-			logger.Error.Printf("listing timeline projects for quota: %v", err)
+			logger.Error.Printf("counting timeline projects for quota: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to save timeline")
 			return
 		}
-		if projectQuotaExceeded(w, len(existing)) {
+		if projectQuotaExceeded(w, count) {
 			return
 		}
 
@@ -118,7 +119,7 @@ func ListTimelineProjectsHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		projects, err := d.Timeline.List(user.ID)
+		projects, err := d.Timeline.ListSummaries(user.ID)
 		if err != nil {
 			logger.Error.Printf("listing timeline projects: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to load timelines")
@@ -281,14 +282,29 @@ func RenderTimelineHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 			return
 		}
 
+		if err := d.Quota.VerifyJob(user.ID); err != nil {
+			if errors.Is(err, quota.ErrExceeded) {
+				writeError(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
+			logger.Error.Printf("checking output quota for timeline render: %v", err)
+			writeError(w, http.StatusInternalServerError, "failed to check storage quota")
+			return
+		}
+
 		created, err := d.Jobs.CreateQueuedLimited(
 			plan.PrimaryVideoID,
 			string(opsJSON),
 			d.Cfg.MaxConcurrentJobsPerUser,
 			d.Cfg.MaxGlobalConcurrentJobs,
+			d.Cfg.MaxOutputsPerUser,
 		)
 		if errors.Is(err, db.ErrActiveJob) {
 			writeError(w, http.StatusConflict, "the source video already has an active job")
+			return
+		}
+		if errors.Is(err, db.ErrOutputQuotaExceeded) {
+			writeError(w, http.StatusTooManyRequests, "output limit reached; delete an old job or output first")
 			return
 		}
 		if errors.Is(err, db.ErrQuotaExceeded) {

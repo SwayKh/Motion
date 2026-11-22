@@ -43,6 +43,7 @@ type Deps struct {
 	Projects *db.EditProjectStore
 	Timeline *db.TimelineProjectStore
 	Previews *preview.Manager
+	Quota    *quota.Manager
 	Service  *service.VideoService
 }
 
@@ -56,6 +57,7 @@ func NewDeps(database *sql.DB, st *storage.Manager, cfg *config.Config) *Deps {
 		cfg = config.Load()
 	}
 	videos := db.NewVideoStore(database)
+	quotas := quota.New(database, cfg)
 	return &Deps{
 		DB:       database,
 		Storage:  st,
@@ -65,7 +67,8 @@ func NewDeps(database *sql.DB, st *storage.Manager, cfg *config.Config) *Deps {
 		Projects: db.NewEditProjectStore(database),
 		Timeline: db.NewTimelineProjectStore(database),
 		Previews: preview.New(cfg.PreviewDir),
-		Service:  service.NewVideoService(videos, st, quota.New(database, cfg), cfg),
+		Quota:    quotas,
+		Service:  service.NewVideoService(videos, st, quotas, cfg),
 	}
 }
 
@@ -111,6 +114,10 @@ func UploadHandler(d *Deps) http.HandlerFunc {
 
 		video, err := d.Service.Upload(file, header, userID)
 		if err != nil {
+			if errors.Is(err, quota.ErrExceeded) {
+				writeError(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
 			if service.IsUploadClientError(err) {
 				writeError(w, http.StatusBadRequest, err.Error())
 				return
@@ -173,14 +180,29 @@ func ProcessHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 			return
 		}
 
+		if err := d.Quota.VerifyJob(user.ID); err != nil {
+			if errors.Is(err, quota.ErrExceeded) {
+				writeError(w, http.StatusTooManyRequests, err.Error())
+				return
+			}
+			logger.Error.Printf("checking output quota for video=%s: %v", id, err)
+			writeError(w, http.StatusInternalServerError, "failed to check storage quota")
+			return
+		}
+
 		created, err := d.Jobs.CreateQueuedLimited(
 			id,
 			string(opsJSON),
 			d.Cfg.MaxConcurrentJobsPerUser,
 			d.Cfg.MaxGlobalConcurrentJobs,
+			d.Cfg.MaxOutputsPerUser,
 		)
 		if errors.Is(err, db.ErrActiveJob) {
 			writeError(w, http.StatusConflict, "video already has an active job")
+			return
+		}
+		if errors.Is(err, db.ErrOutputQuotaExceeded) {
+			writeError(w, http.StatusTooManyRequests, "output limit reached; delete an old job or output first")
 			return
 		}
 		if errors.Is(err, db.ErrQuotaExceeded) {

@@ -254,6 +254,7 @@ func MeHandler(database *sql.DB) http.HandlerFunc {
 func ChangePasswordHandler(database *sql.DB, cfg *config.Config) http.HandlerFunc {
 	userStore := db.NewUserStore(database)
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
+	resetStore := db.NewResetTokenStore(database)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
@@ -288,6 +289,9 @@ func ChangePasswordHandler(database *sql.DB, cfg *config.Config) http.HandlerFun
 		if err := userStore.UpdatePassword(user.ID, hash); err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to update password")
 			return
+		}
+		if err := resetStore.DeleteAllForUser(user.ID); err != nil {
+			logger.Error.Printf("invalidating reset tokens for user=%s: %v", user.ID, err)
 		}
 		// Revoke all sessions except maybe current? Requirement says "revoke existing sessions after a password change" - revoke all
 		sess := getSession(r)
@@ -333,10 +337,12 @@ func RequestPasswordResetHandler(database *sql.DB, cfg *config.Config, resetLimi
 					ExpiresAt: time.Now().Add(15 * time.Minute),
 					CreatedAt: time.Now(),
 				}
-				_ = resetStore.Create(reset)
-				// Try to send email if configured
-				if sender != nil {
-					_ = sender.Send(user.Email, "Password reset", "Use this token to reset your password: "+token+"\nOr visit: "+cfg.BaseURL+"/reset.html#token="+token)
+				if err := resetStore.ReplaceForUser(reset); err != nil {
+					logger.Error.Printf("storing password reset token for user=%s: %v", user.ID, err)
+				} else if sender != nil {
+					if err := sender.Send(user.Email, "Password reset", "Use this token to reset your password: "+token+"\nOr visit: "+cfg.BaseURL+"/reset.html#token="+token); err != nil {
+						logger.Error.Printf("sending password reset email for user=%s: %v", user.ID, err)
+					}
 				}
 				// In dev/test without email, do NOT expose token in API response
 			}

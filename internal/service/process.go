@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"os"
 	"os/exec"
@@ -193,6 +194,11 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 		return nil, internalUploadError("failed to read video metadata", err)
 	}
 
+	if mediaKind == models.MediaKindVideo {
+		if math.IsNaN(meta.Duration) || math.IsInf(meta.Duration, 0) || meta.Duration <= 0 {
+			return nil, invalidUploadError("unable to determine the video duration; the file may be unsupported or corrupt", nil)
+		}
+	}
 	if meta.Duration > s.cfg.MaxDurationSeconds {
 		return nil, invalidUploadError(fmt.Sprintf("video exceeds the %d minute limit", int(s.cfg.MaxDurationSeconds)/60), nil)
 	}
@@ -273,10 +279,6 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 func isImageMetadata(meta *media.VideoMetadata) bool {
 	switch strings.ToLower(meta.Format) {
 	case "png_pipe", "jpeg_pipe", "webp_pipe", "image2":
-		return true
-	}
-	switch strings.ToLower(meta.VideoCodec) {
-	case "png", "webp":
 		return true
 	}
 	return false
@@ -448,6 +450,10 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 	if err != nil {
 		_ = os.Remove(tempPath)
 		return result, fmt.Errorf("saving processing output: %w", err)
+	}
+	if err := ctx.Err(); err != nil {
+		_ = st.Remove(storedPath)
+		return result, err
 	}
 	result.OutputPath = storedPath
 	result.Encrypted = encrypted

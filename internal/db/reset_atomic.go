@@ -1,7 +1,9 @@
 package db
 
 import (
+	"database/sql"
 	"errors"
+	"time"
 )
 
 func (s *ResetTokenStore) ConsumeTokenAndResetPassword(userID, tokenHash, newPasswordHash string) error {
@@ -11,8 +13,26 @@ func (s *ResetTokenStore) ConsumeTokenAndResetPassword(userID, tokenHash, newPas
 	}
 	defer tx.Rollback()
 
-	// Atomically consume token
-	res, err := tx.Exec(`UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE token_hash = ? AND used_at IS NULL AND expires_at > CURRENT_TIMESTAMP`, tokenHash)
+	// Compare the expiry in Go. Reset rows are written with a Go time value,
+	// which carries a local timezone offset; comparing that text against
+	// SQLite's UTC CURRENT_TIMESTAMP is wrong on non-UTC hosts.
+	var expiresAt time.Time
+	var usedAt sql.NullTime
+	err = tx.QueryRow(`
+		SELECT expires_at, used_at
+		FROM password_reset_tokens
+		WHERE token_hash = ?
+	`, tokenHash).Scan(&expiresAt, &usedAt)
+	if errors.Is(err, sql.ErrNoRows) || usedAt.Valid || time.Now().After(expiresAt) {
+		return errors.New("invalid or expired token")
+	}
+	if err != nil {
+		return err
+	}
+
+	// Consume the token atomically. The used_at guard makes two concurrent
+	// resets race safely: only one can update the row.
+	res, err := tx.Exec(`UPDATE password_reset_tokens SET used_at = CURRENT_TIMESTAMP WHERE token_hash = ? AND used_at IS NULL`, tokenHash)
 	if err != nil {
 		return err
 	}
@@ -34,8 +54,11 @@ func (s *ResetTokenStore) ConsumeTokenAndResetPassword(userID, tokenHash, newPas
 		return ErrUserNotFound
 	}
 
-	// Revoke sessions
+	// Revoke sessions and invalidate every other outstanding reset link.
 	if _, err := tx.Exec(`UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP WHERE user_id = ? AND revoked_at IS NULL`, userID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM password_reset_tokens WHERE user_id = ?`, userID); err != nil {
 		return err
 	}
 

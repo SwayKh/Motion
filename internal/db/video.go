@@ -382,6 +382,7 @@ func (s *VideoStore) ListExpiredVideos(before time.Time) ([]models.Video, error)
 		FROM videos
 		WHERE
 			created_at < ?
+			AND user_id IS NOT NULL
 			AND status IN (?, ?, ?)
 			AND NOT EXISTS (
 				SELECT 1
@@ -440,7 +441,7 @@ func (s *VideoStore) DeleteExpiredVideo(id string, before time.Time) (*CleanupTa
 	err = tx.QueryRow(`
 		SELECT original_path, output_path, status, created_at
 		FROM videos
-		WHERE id = ?
+		WHERE id = ? AND user_id IS NOT NULL
 	`, id).Scan(&target.OriginalPath, &outputPath, &status, &createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false, nil

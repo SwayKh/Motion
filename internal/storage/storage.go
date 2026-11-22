@@ -85,10 +85,10 @@ func (m *Manager) EnsureDirs() error {
 		path string
 		mode os.FileMode
 	}{
-		{m.uploadDir, 0o755},
-		{m.outputDir, 0o755},
+		{m.uploadDir, 0o700},
+		{m.outputDir, 0o700},
 		{m.tempDir, 0o700},
-		{m.previewDir, 0o755},
+		{m.previewDir, 0o700},
 	}
 	for _, d := range dirs {
 		if d.path == "" {
@@ -96,6 +96,9 @@ func (m *Manager) EnsureDirs() error {
 		}
 		if err := os.MkdirAll(d.path, d.mode); err != nil {
 			return fmt.Errorf("creating directory %s: %w", d.path, err)
+		}
+		if err := os.Chmod(d.path, d.mode); err != nil {
+			return fmt.Errorf("setting permissions on %s: %w", d.path, err)
 		}
 	}
 	return nil
@@ -236,6 +239,12 @@ func (m *Manager) DecryptToTemp(srcPath, wrappedKey string, encrypted bool) (str
 // EncryptInPlace encrypts an existing plaintext file, replacing it with its
 // encrypted form, and returns the wrapped data-encryption key. It is used by the
 // encrypt-media migration command.
+//
+// The wrapped key is written to a sidecar (<path>.enckey) before the ciphertext
+// replaces the original. If the process dies before the caller persists the key
+// in the database, the next migration can recover it from the sidecar instead
+// of leaving an unrecoverable file. Callers must remove the sidecar after the
+// database update succeeds.
 func (m *Manager) EncryptInPlace(path string) (string, error) {
 	if !m.EncryptionEnabled() {
 		return "", errors.New("MOTION_ENCRYPTION_KEY is not configured")
@@ -244,20 +253,31 @@ func (m *Manager) EncryptInPlace(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	wrapped, err := m.km.Wrap(dek)
+	if err != nil {
+		return "", err
+	}
 	tmp := path + ".enc"
 	if err := mediacrypt.EncryptFile(path, tmp, dek); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := os.WriteFile(m.KeySidecarPath(path), []byte(wrapped), 0o600); err != nil {
 		_ = os.Remove(tmp)
 		return "", err
 	}
-	wrapped, err := m.km.Wrap(dek)
-	if err != nil {
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		_ = os.Remove(m.KeySidecarPath(path))
 		return "", err
 	}
 	return wrapped, nil
+}
+
+// KeySidecarPath is where EncryptInPlace temporarily records a wrapped key
+// before the database is updated.
+func (m *Manager) KeySidecarPath(path string) string {
+	return path + ".enckey"
 }
 
 // DecryptInPlace decrypts an encrypted file, replacing it with its plaintext

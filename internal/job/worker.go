@@ -128,6 +128,15 @@ func (m *Manager) runJob(job *models.Job) {
 		logger.Info.Printf("job=%s timed out after %s", job.ID, m.timeout)
 		return
 
+	case processErr == nil && errors.Is(ctx.Err(), context.DeadlineExceeded):
+		// Saving/encrypting the output happens after the FFmpeg pipeline. A
+		// deadline that fires there must still fail the job, not record a
+		// half-finished result.
+		removeJobArtifacts(job, m.st)
+		m.failOrCancel(job.ID, "processing timed out while saving the output")
+		logger.Info.Printf("job=%s timed out after %s", job.ID, m.timeout)
+		return
+
 	case processErr != nil:
 		removeJobArtifacts(job, m.st)
 		m.failOrCancel(job.ID, processErr.Error())

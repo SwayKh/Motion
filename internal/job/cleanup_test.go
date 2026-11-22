@@ -85,8 +85,10 @@ func addCleanupVideo(t *testing.T, env *cleanupTestEnv, id, status string) *mode
 	originalPath := filepath.Join("uploads", id+".mp4")
 	writeCleanupFile(t, originalPath)
 
+	userID := "cleanup-user"
 	video := &models.Video{
 		ID:           id,
+		UserID:       &userID,
 		OriginalPath: originalPath,
 		OriginalName: id + ".mp4",
 		FileSize:     1024,

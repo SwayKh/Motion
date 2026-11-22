@@ -84,6 +84,8 @@ func requestWaveformBuckets(r *http.Request, duration float64) int {
 // on first use. The source is decrypted to a scratch file only when generation
 // is actually required.
 func (d *Deps) ensureThumbnailStrip(ctx context.Context, video *models.Video, count, height int) (media.ThumbnailStrip, string, func(), error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	noop := func() {}
 	count = media.ClampThumbnailCount(count)
 	if height <= 0 {
@@ -183,6 +185,8 @@ func probeStrip(path string, count int) (media.ThumbnailStrip, bool) {
 
 // ensureWaveform returns cached waveform peaks, generating them on first use.
 func (d *Deps) ensureWaveform(ctx context.Context, video *models.Video, buckets int) (waveformCache, error) {
+	ctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+	defer cancel()
 	buckets = media.ClampWaveformBuckets(buckets)
 	path := d.Previews.WaveformPath(video.ID, buckets)
 	cacheEnabled := !d.Storage.EncryptionEnabled()

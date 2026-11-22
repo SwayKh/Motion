@@ -72,6 +72,50 @@ func (s *EditProjectStore) Get(id, userID string) (*models.EditProject, error) {
 	return scanEditProject(row)
 }
 
+// EditProjectSummary is the list representation of a saved edit project. The
+// request payload can be large and is only needed when opening the project.
+type EditProjectSummary struct {
+	ID        string    `json:"id"`
+	VideoID   string    `json:"videoId"`
+	Name      string    `json:"name"`
+	CreatedAt time.Time `json:"createdAt"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func (s *EditProjectStore) ListSummaries(userID string) ([]EditProjectSummary, error) {
+	rows, err := s.db.Query(`
+		SELECT id, video_id, name, created_at, updated_at
+		FROM edit_projects
+		WHERE user_id = ?
+		ORDER BY updated_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("listing edit projects: %w", err)
+	}
+	defer rows.Close()
+
+	summaries := make([]EditProjectSummary, 0)
+	for rows.Next() {
+		var item EditProjectSummary
+		if err := rows.Scan(&item.ID, &item.VideoID, &item.Name, &item.CreatedAt, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		summaries = append(summaries, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return summaries, nil
+}
+
+func (s *EditProjectStore) Count(userID string) (int, error) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM edit_projects WHERE user_id = ?`, userID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting edit projects: %w", err)
+	}
+	return count, nil
+}
+
 func (s *EditProjectStore) List(userID string) ([]models.EditProject, error) {
 	rows, err := s.db.Query(`
 		SELECT id, user_id, video_id, name, request, created_at, updated_at

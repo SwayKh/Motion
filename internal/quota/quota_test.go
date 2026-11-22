@@ -247,3 +247,41 @@ func TestCompletedJobOutputsCountTowardStorage(t *testing.T) {
 		t.Fatalf("storage check ignored job output: error = %v, want ErrExceeded", err)
 	}
 }
+
+func TestVerifyJobCountsActiveJobsAsFutureOutputs(t *testing.T) {
+	database := openQuotaDB(t)
+	insertQuotaUser(t, database, "user-job")
+	addQuotaVideo(t, database, "video-job", "user-job", 1000)
+
+	jobs := db.NewJobStore(database)
+	if _, err := jobs.CreateQueued("video-job", `{"operations":[{"type":"flip"}]}`); err != nil {
+		t.Fatalf("create queued job: %v", err)
+	}
+
+	m := newQuotaManager(t, database, func(c *config.Config) {
+		c.MaxOutputsPerUser = 1
+		c.MinFreeDiskBytes = 0
+	})
+	if err := m.VerifyJob("user-job"); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("VerifyJob error = %v, want ErrExceeded", err)
+	}
+}
+
+func TestVerifyJobCountsPendingOutputBytes(t *testing.T) {
+	database := openQuotaDB(t)
+	insertQuotaUser(t, database, "user-bytes")
+	addQuotaVideo(t, database, "video-bytes", "user-bytes", 900)
+
+	jobs := db.NewJobStore(database)
+	if _, err := jobs.CreateQueued("video-bytes", `{"operations":[{"type":"flip"}]}`); err != nil {
+		t.Fatalf("create queued job: %v", err)
+	}
+
+	m := newQuotaManager(t, database, func(c *config.Config) {
+		c.MaxStoredBytesPerUser = 1000
+		c.MinFreeDiskBytes = 0
+	})
+	if err := m.VerifyJob("user-bytes"); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("VerifyJob error = %v, want ErrExceeded", err)
+	}
+}

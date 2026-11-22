@@ -186,6 +186,9 @@ func (c *Config) Validate() error {
 	if c.EncryptionKey != "" && len(c.EncryptionKey) < 16 {
 		return fmt.Errorf("MOTION_ENCRYPTION_KEY looks invalid")
 	}
+	if c.RequireEmailVerification && c.SMTPHost == "" && !c.DevEmailOutbox {
+		return fmt.Errorf("REQUIRE_EMAIL_VERIFICATION requires SMTP_HOST or DEV_EMAIL_OUTBOX so verification links can be delivered")
+	}
 	return nil
 }
 

@@ -106,6 +106,50 @@ func (s *TimelineProjectStore) Get(id, userID string) (*timeline.Project, error)
 	return scanTimelineProject(row)
 }
 
+// TimelineProjectSummary is the list representation of a saved timeline. It
+// omits the potentially large tracks/clips payload; the editor fetches the full
+// project only when it opens one.
+type TimelineProjectSummary struct {
+	ID        string    `json:"id"`
+	Name      string    `json:"name"`
+	Revision  int       `json:"revision"`
+	UpdatedAt time.Time `json:"updatedAt"`
+}
+
+func (s *TimelineProjectStore) ListSummaries(userID string) ([]TimelineProjectSummary, error) {
+	rows, err := s.db.Query(`
+		SELECT id, name, revision, updated_at
+		FROM timeline_projects
+		WHERE user_id = ?
+		ORDER BY updated_at DESC
+	`, userID)
+	if err != nil {
+		return nil, fmt.Errorf("listing timeline projects: %w", err)
+	}
+	defer rows.Close()
+
+	summaries := make([]TimelineProjectSummary, 0)
+	for rows.Next() {
+		var item TimelineProjectSummary
+		if err := rows.Scan(&item.ID, &item.Name, &item.Revision, &item.UpdatedAt); err != nil {
+			return nil, err
+		}
+		summaries = append(summaries, item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return summaries, nil
+}
+
+func (s *TimelineProjectStore) Count(userID string) (int, error) {
+	var count int
+	if err := s.db.QueryRow(`SELECT COUNT(1) FROM timeline_projects WHERE user_id = ?`, userID).Scan(&count); err != nil {
+		return 0, fmt.Errorf("counting timeline projects: %w", err)
+	}
+	return count, nil
+}
+
 func (s *TimelineProjectStore) List(userID string) ([]timeline.Project, error) {
 	rows, err := s.db.Query(`
 		SELECT id, user_id, name, project, revision, created_at, updated_at

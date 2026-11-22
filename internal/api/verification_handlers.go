@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"fmt"
 	"net/http"
 	"time"
 
@@ -41,11 +42,13 @@ func issueVerificationEmail(database *sql.DB, cfg *config.Config, sender email.S
 
 	if sender != nil {
 		link := cfg.BaseURL + "/verify.html#token=" + token
-		_ = sender.Send(
+		if err := sender.Send(
 			user.Email,
 			"Verify your Motion account",
 			"Confirm your email address by opening this link:\n"+link+"\n\nIf you did not create a Motion account you can ignore this message.",
-		)
+		); err != nil {
+			return fmt.Errorf("sending verification email: %w", err)
+		}
 	}
 	return nil
 }

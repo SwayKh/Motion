@@ -76,12 +76,12 @@ func CreateEditProjectHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		existing, err := d.Projects.List(user.ID)
+		count, err := d.Projects.Count(user.ID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load edit projects")
 			return
 		}
-		if projectQuotaExceeded(w, len(existing)) {
+		if projectQuotaExceeded(w, count) {
 			return
 		}
 
@@ -108,17 +108,12 @@ func ListEditProjectsHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		projects, err := d.Projects.List(user.ID)
+		projects, err := d.Projects.ListSummaries(user.ID)
 		if err != nil {
 			writeError(w, http.StatusInternalServerError, "failed to load edit projects")
 			return
 		}
-
-		response := make([]editProjectResponse, 0, len(projects))
-		for i := range projects {
-			response = append(response, toEditProjectResponse(&projects[i]))
-		}
-		writeJSON(w, http.StatusOK, response)
+		writeJSON(w, http.StatusOK, projects)
 	}
 }
 

@@ -12,11 +12,12 @@ import (
 )
 
 var (
-	ErrVideoNotFound     = errors.New("video not found")
-	ErrJobNotFound       = errors.New("job not found")
-	ErrActiveJob         = errors.New("video already has an active job")
-	ErrJobNotCancellable = errors.New("job cannot be cancelled")
-	ErrQuotaExceeded     = errors.New("job quota exceeded")
+	ErrVideoNotFound       = errors.New("video not found")
+	ErrJobNotFound         = errors.New("job not found")
+	ErrActiveJob           = errors.New("video already has an active job")
+	ErrJobNotCancellable   = errors.New("job cannot be cancelled")
+	ErrQuotaExceeded       = errors.New("job quota exceeded")
+	ErrOutputQuotaExceeded = errors.New("output quota exceeded")
 )
 
 type JobStore struct {
@@ -108,16 +109,17 @@ func scanJob(row rowScanner) (*models.Job, error) {
 }
 
 func (s *JobStore) CreateQueued(videoID, operations string) (*models.Job, error) {
-	return s.createQueued(videoID, operations, 0, 0)
+	return s.createQueued(videoID, operations, 0, 0, 0)
 }
 
 // CreateQueuedLimited creates a queued job while enforcing per-user and global
-// active-job limits atomically inside the same transaction.
-func (s *JobStore) CreateQueuedLimited(videoID, operations string, perUserLimit, globalLimit int) (*models.Job, error) {
-	return s.createQueued(videoID, operations, perUserLimit, globalLimit)
+// active-job limits and the per-user output limit atomically inside the same
+// transaction. A zero outputLimit disables the output check.
+func (s *JobStore) CreateQueuedLimited(videoID, operations string, perUserLimit, globalLimit, outputLimit int) (*models.Job, error) {
+	return s.createQueued(videoID, operations, perUserLimit, globalLimit, outputLimit)
 }
 
-func (s *JobStore) createQueued(videoID, operations string, perUserLimit, globalLimit int) (*models.Job, error) {
+func (s *JobStore) createQueued(videoID, operations string, perUserLimit, globalLimit, outputLimit int) (*models.Job, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return nil, fmt.Errorf("starting job creation: %w", err)
@@ -183,6 +185,22 @@ func (s *JobStore) createQueued(videoID, operations string, perUserLimit, global
 		}
 		if globalActive >= globalLimit {
 			return nil, ErrQuotaExceeded
+		}
+	}
+	// Completed jobs are stored outputs; queued and processing jobs will add
+	// another output, so they count towards the same limit. The check runs in
+	// the creation transaction to stop concurrent requests from overshooting.
+	if outputLimit > 0 && userID.Valid {
+		var userOutputs int
+		if err := tx.QueryRow(`
+			SELECT COUNT(1)
+			FROM jobs
+			WHERE user_id = ? AND status IN ('queued', 'processing', 'cancel_requested', 'completed')
+		`, userID.String).Scan(&userOutputs); err != nil {
+			return nil, fmt.Errorf("checking per-user output quota: %w", err)
+		}
+		if userOutputs >= outputLimit {
+			return nil, ErrOutputQuotaExceeded
 		}
 	}
 
