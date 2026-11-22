@@ -5,9 +5,12 @@ services:
       dockerfile: Dockerfile
     container_name: motion
     restart: unless-stopped
+    # The app handles SIGTERM and drains jobs; give it more than Docker's 10s.
+    stop_grace_period: 30s
+    init: true
     # No host port is published: another service already owns host :8080.
     # Caddy reaches Motion as http://motion:8080 over the shared `homelab`
-    # network and terminates TLS for the public hostname (e.g. motion.swkh.com).
+    # network and terminates TLS for the public hostname.
     expose:
       - "8080"
     env_file:
@@ -26,6 +29,11 @@ services:
       timeout: 5s
       retries: 3
       start_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
 
 volumes:
   motion_data:

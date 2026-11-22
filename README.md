@@ -631,7 +631,9 @@ To expose Motion directly instead, add a `ports: ["8080:8080"]` mapping (only if
 - `motion_outputs` persists `outputs/` (processed files)
 
 ### Configuration
-Configure via environment variables in `docker-compose.yml` or `.env`. See `.env.example` for all options. The container runs as non-root user `motion`, uses `ffmpeg` from the base image, and has a health check on `GET /health`. The image sets `APP_ENV=production`, so `SECURE_COOKIES` defaults to true and the development email outbox is off.
+Configure via environment variables in `docker-compose.yml` or `.env`. See `.env.example` for all options. The container runs as non-root user `motion`, uses `ffmpeg` from the base image, and has a health check on `GET /health`.
+
+`.env.example` is safe to copy for Docker: `APP_ENV` and `SECURE_COOKIES` are commented out so the image's production defaults apply (`APP_ENV=production`, secure cookies on), and `DEV_EMAIL_OUTBOX=false` keeps one-time email tokens off disk. For plain-HTTP local development, uncomment `APP_ENV=development` and set `DEV_EMAIL_OUTBOX=true` if you want links in `data/outbox.log`.
 
 ### Encryption at rest
 Set `MOTION_ENCRYPTION_KEY` (base64, 32 bytes; generate with `openssl rand -base64 32`) to encrypt new uploads and outputs. Keep the key safe and backed up: losing it makes encrypted media unrecoverable. To encrypt or decrypt existing media in place, run the CLI inside the container while the service is stopped:
@@ -644,8 +646,23 @@ docker compose run --rm motion decrypt-media
 ### Reverse proxy & HTTPS
 Run behind a reverse proxy and terminate TLS. Set `SECURE_COOKIES=true` (already the production default) and set `TRUSTED_PROXIES` to the proxy's address/CIDR so rate limiting sees real client IPs.
 
-### Backup
-Backup volumes: `motion_data`, `motion_uploads`, `motion_outputs`. For SQLite consistency, stop the app or use an online backup strategy. Back up `MOTION_ENCRYPTION_KEY` separately from the encrypted media.
+### Backup and restore
+`scripts/backup.sh` and `scripts/restore.sh` create and restore a complete set: the SQLite database and data directory, uploads, outputs, and the `.env` file (which holds `MOTION_ENCRYPTION_KEY`). A backup without the key cannot restore encrypted media.
+
+```bash
+# Docker: stops the container for a consistent snapshot, then starts it again.
+./scripts/backup.sh                 # writes ./motion-backup-<UTC timestamp>/
+./scripts/backup.sh --online        # keep the service running (best effort)
+./scripts/restore.sh ./motion-backup-20261122T...
+
+# Direct installation (not Docker)
+./scripts/backup.sh --host-dir /opt/motion
+./scripts/restore.sh ./motion-backup-... --host-dir /opt/motion
+```
+
+The scripts verify `SHA256SUMS` before restoring, refuse backups without a non-empty `data/app.db`, and refuse host-mode restores into non-empty data directories unless `--force` is passed. Docker-mode restore waits for the container's `/health` endpoint before reporting success. If the backup has no `env` file, the scripts warn: encrypted media cannot be read without the original `MOTION_ENCRYPTION_KEY`. Keep backups private.
+
+Docker mode was written against the compose container name `motion` and could not be machine-tested in this environment (Docker is unavailable here); host mode is tested.
 
 ### Upgrade
 Pull new code, rebuild image, restart containers. Migrations run on startup.

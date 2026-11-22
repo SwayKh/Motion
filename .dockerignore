@@ -23,3 +23,12 @@ UI/
 output/
 example*
 testing*
+
+# Browser test tooling and artifacts
+tests/
+test-results/
+playwright-report/
+blob-report/
+package.json
+package-lock.json
+playwright.config.js
