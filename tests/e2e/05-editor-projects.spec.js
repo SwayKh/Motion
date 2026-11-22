@@ -181,6 +181,7 @@ test.describe("editor overlays, properties and projects", () => {
     // Rename Alpha and switch immediately: the editor must flush the pending
     // save before loading the other project.
     await page.locator(".project-item", { hasText: "Alpha" }).click();
+    await expect(page.locator("#projectNameInput")).toHaveValue("Alpha");
     await page.fill("#projectNameInput", "Alpha updated");
     await page.locator(".project-item", { hasText: "Beta" }).click();
     await expect(page.locator("#projectNameInput")).toHaveValue("Beta");

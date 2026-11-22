@@ -127,12 +127,16 @@ test.describe("quick video processing", () => {
     await addOperation(page, "Speed", async (p) => {
       await p.selectOption("#speedFactor", "0.5");
     });
+    // Hold the request briefly so the disabled state is observable even when
+    // the local FFmpeg job is very fast.
+    await page.route("**/videos/*/process", async (route) => {
+      await new Promise((resolve) => setTimeout(resolve, 800));
+      await route.continue();
+    });
     await page.click("#processBtn");
-    // The button is disabled immediately after queueing and stays disabled
-    // until the job reaches a terminal state.
     await expect(page.locator("#processBtn")).toBeDisabled();
-    const result = await processAndWait(page);
-    expect(result).toContain("Ready");
+    await expect(page.locator("#jobBody")).toContainText("Ready", { timeout: 120_000 });
+    await page.unroute("**/videos/*/process");
     await expect(page.locator("#processBtn")).toBeEnabled();
   });
 });

@@ -45,6 +45,7 @@
   let currentPreviewClipId = null;
   let saveTimer = null;
   let saving = false;
+  let openSeq = 0;
   let dirty = false;
   let pendingSave = false;
   let renderJobId = null;
@@ -650,6 +651,7 @@
       pendingSave = true;
       return;
     }
+    clearTimeout(saveTimer);
     saving = true;
     // Capture the project being saved: opening or creating another timeline
     // while the request is in flight must not retarget the response.
@@ -665,8 +667,11 @@
       } else {
         res = await apiFetch("/api/timeline-projects", { method: "POST", body: target });
       }
-      if (project !== target) return;
       const data = await res.json().catch(() => ({}));
+      // A create that finished after the user switched projects still belongs
+      // to the captured project object; keep its id so it is not orphaned.
+      if (res.ok && target.id == null && data.id) target.id = data.id;
+      if (project !== target) return;
       if (res.status === 409) {
         saveStatus.textContent = "Changed in another session — reload to continue";
         toast("This timeline was changed elsewhere", "error");
@@ -769,19 +774,38 @@
     }
   }
 
-  async function openProject(id) {
+  // waitForSave lets project switching wait for an in-flight save (and any
+  // queued save) before changing the current project.
+  async function waitForSave() {
+    while (saving || pendingSave) {
+      await new Promise((resolve) => setTimeout(resolve, 25));
+    }
+  }
+
+  async function flushSave() {
+    await waitForSave();
     if (dirty) await saveNow();
+    await waitForSave();
+  }
+
+  // openSeq makes only the most recent project request win, so a slow load
+  // cannot overwrite a project the user opened afterwards.
+  async function openProject(id) {
+    const seq = ++openSeq;
+    await flushSave();
+    if (seq !== openSeq) return;
     try {
       const res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(id), { cache: "no-store" });
       if (!res.ok) {
-        toast("Could not open timeline", "error");
+        if (seq === openSeq) toast("Could not open timeline", "error");
         return;
       }
       const data = await res.json();
+      if (seq !== openSeq) return;
       applyProject(data);
       toast("Timeline opened", "success");
     } catch (e) {
-      toast("Could not open timeline", "error");
+      if (seq === openSeq) toast("Could not open timeline", "error");
     }
   }
 
@@ -813,6 +837,7 @@
   }
 
   function resetProject() {
+    openSeq++;
     applyProject(newProject());
     saveStatus.textContent = "New timeline (unsaved)";
   }
@@ -1572,7 +1597,7 @@
     });
     $("newProjectBtn").addEventListener("click", async () => {
       if (!confirm("Start a new timeline? The current one is saved automatically.")) return;
-      if (dirty) await saveNow();
+      await flushSave();
       resetProject();
     });
     $("saveBtn").addEventListener("click", saveNow);
