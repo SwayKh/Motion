@@ -346,6 +346,12 @@ func (m *Manager) Remove(path string) error {
 	if path == "" {
 		return nil
 	}
+	// Callers pass paths from the database. Refuse anything outside the
+	// managed upload/output directories so a corrupted row cannot delete an
+	// arbitrary file.
+	if !m.Contains(path) {
+		return fmt.Errorf("refusing to remove a path outside managed storage")
+	}
 	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
 		return err
 	}

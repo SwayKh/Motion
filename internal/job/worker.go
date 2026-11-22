@@ -42,7 +42,15 @@ func (m *Manager) worker(id int) {
 }
 
 func (m *Manager) runJob(job *models.Job) {
-	ctx, cancel := context.WithCancel(m.ctx)
+	var (
+		ctx    context.Context
+		cancel context.CancelFunc
+	)
+	if m.timeout > 0 {
+		ctx, cancel = context.WithTimeout(m.ctx, m.timeout)
+	} else {
+		ctx, cancel = context.WithCancel(m.ctx)
+	}
 	m.registerCancel(job.ID, cancel)
 	defer func() {
 		cancel()
@@ -114,13 +122,23 @@ func (m *Manager) runJob(job *models.Job) {
 		m.requeueOrCancel(job.ID)
 		return
 
+	case errors.Is(processErr, context.DeadlineExceeded):
+		removeJobArtifacts(job, m.st)
+		m.failOrCancel(job.ID, "processing timed out; the video may be too complex for the configured limit")
+		logger.Info.Printf("job=%s timed out after %s", job.ID, m.timeout)
+		return
+
 	case processErr != nil:
 		removeJobArtifacts(job, m.st)
 		m.failOrCancel(job.ID, processErr.Error())
 		return
 	}
 
-	updated, ok, err := m.jobs.CompleteWithOutput(job.ID, result.OutputPath, result.Encrypted, result.EncKey)
+	var outputSize int64
+	if info, statErr := os.Stat(result.OutputPath); statErr == nil {
+		outputSize = info.Size()
+	}
+	updated, ok, err := m.jobs.CompleteWithOutput(job.ID, result.OutputPath, outputSize, result.Encrypted, result.EncKey)
 	if err != nil {
 		logger.Error.Printf("job=%s completion update failed err=%v", job.ID, err)
 		removeJobArtifacts(job, m.st)

@@ -255,3 +255,29 @@ func TestDefaultManagerLayout(t *testing.T) {
 		t.Fatalf("unexpected default dirs: %q %q", m.UploadDir(), m.OutputDir())
 	}
 }
+
+func TestRemoveRefusesPathsOutsideStorage(t *testing.T) {
+	m := newTestManager(t, false)
+
+	outside := filepath.Join(t.TempDir(), "keep.txt")
+	if err := os.WriteFile(outside, []byte("keep"), 0o600); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	if err := m.Remove(outside); err == nil {
+		t.Fatal("Remove accepted a path outside managed storage")
+	}
+	if _, err := os.Stat(outside); err != nil {
+		t.Fatalf("outside file was removed: %v", err)
+	}
+
+	inside := m.UploadPath("remove-me.mp4")
+	if err := os.WriteFile(inside, []byte("x"), 0o600); err != nil {
+		t.Fatalf("write inside file: %v", err)
+	}
+	if err := m.Remove(inside); err != nil {
+		t.Fatalf("Remove inside storage: %v", err)
+	}
+	if _, err := os.Stat(inside); !os.IsNotExist(err) {
+		t.Fatalf("inside file still exists: %v", err)
+	}
+}

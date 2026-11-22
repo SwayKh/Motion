@@ -8,6 +8,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/SwayKh/Motion/internal/config"
+	"github.com/SwayKh/Motion/internal/mediacrypt"
 	"github.com/SwayKh/Motion/internal/models"
 )
 
@@ -197,5 +199,38 @@ func TestDeleteVideoRemovesPreviews(t *testing.T) {
 	matches, _ := filepath.Glob(filepath.Join(e.dir, "data", "previews", "*_"+video.ID+"_*"))
 	if len(matches) != 0 {
 		t.Fatalf("preview cache not cleaned up: %v", matches)
+	}
+}
+
+// TestPreviewsAreNotCachedWhenEncryptionEnabled verifies that derived plaintext
+// previews are generated per request and never left on disk when encryption at
+// rest is enabled.
+func TestPreviewsAreNotCachedWhenEncryptionEnabled(t *testing.T) {
+	requireVideoTools(t)
+	key, err := mediacrypt.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	e := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.EncryptionKey = key
+	})
+	e.setupAuth(t)
+	video := seedRealVideo(t, e, true)
+
+	resp, body := doRequest(t, http.MethodGet, e.url("/api/videos/"+video.ID+"/thumbnails"), "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("thumbnails status = %d, body=%s", resp.StatusCode, body)
+	}
+	resp, body = doRequest(t, http.MethodGet, e.url("/api/videos/"+video.ID+"/waveform"), "", "")
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("waveform status = %d, body=%s", resp.StatusCode, body)
+	}
+
+	entries, err := os.ReadDir(e.cfg.PreviewDir)
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("read preview dir: %v", err)
+	}
+	for _, entry := range entries {
+		t.Fatalf("preview file %q was cached despite encryption", entry.Name())
 	}
 }

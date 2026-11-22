@@ -19,6 +19,7 @@ import (
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/job"
 	"github.com/SwayKh/Motion/internal/logger"
+	"github.com/SwayKh/Motion/internal/preview"
 	"github.com/SwayKh/Motion/internal/storage"
 )
 
@@ -62,7 +63,8 @@ func main() {
 
 	videoStore := db.NewVideoStore(database)
 	jobStore := db.NewJobStore(database)
-	manager := job.NewManager(jobStore, videoStore, st, cfg.MaxGlobalConcurrentJobs)
+	warnIfEncryptedWithoutKey(database, st)
+	manager := job.NewManager(jobStore, videoStore, st, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)
 
 	// Remove scratch files left behind by a previous crash before workers start.
 	sweepTempFiles(cfg, st)
@@ -79,7 +81,7 @@ func main() {
 	defer stop()
 
 	manager.Start(ctx)
-	go job.StartCleaner(videoStore, st)
+	go job.StartCleaner(videoStore, st, cfg.Retention, cfg.CleanupInterval, preview.New(cfg.PreviewDir))
 	go startTokenCleaner(ctx, database, cfg)
 
 	port := cfg.Port
@@ -94,6 +96,11 @@ func main() {
 		Addr:              port,
 		Handler:           api.NewRouterWithConfig(database, manager, "./web", cfg, st),
 		ReadHeaderTimeout: 10 * time.Second,
+		// Uploads and synchronous preview generation can be slow; these caps
+		// still stop slow-body/slow-read clients from holding connections open.
+		ReadTimeout:  10 * time.Minute,
+		WriteTimeout: 10 * time.Minute,
+		IdleTimeout:  2 * time.Minute,
 	}
 
 	logger.Info.Printf("Starting server on %s (encryption=%v)...", port, st.EncryptionEnabled())
@@ -122,6 +129,30 @@ func main() {
 
 	manager.Stop()
 	logger.Info.Println("server stopped")
+}
+
+// warnIfEncryptedWithoutKey makes a missing key visible at startup instead of
+// only when a user tries to open encrypted media.
+func warnIfEncryptedWithoutKey(database *sql.DB, st *storage.Manager) {
+	if st.EncryptionEnabled() {
+		return
+	}
+	var count int
+	err := database.QueryRow(`
+		SELECT
+			(SELECT COUNT(1) FROM videos WHERE encrypted = 1 OR output_encrypted = 1) +
+			(SELECT COUNT(1) FROM jobs WHERE encrypted = 1)
+	`).Scan(&count)
+	if err != nil {
+		logger.Error.Printf("checking encrypted media at startup: %v", err)
+		return
+	}
+	if count > 0 {
+		logger.Error.Printf(
+			"MOTION_ENCRYPTION_KEY is not set but %d encrypted file record(s) exist; encrypted media cannot be read until the key is restored",
+			count,
+		)
+	}
 }
 
 func ensureDirectories(cfg *config.Config, st *storage.Manager) error {

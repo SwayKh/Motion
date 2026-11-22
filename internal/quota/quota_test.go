@@ -173,3 +173,77 @@ func TestOutputLimit(t *testing.T) {
 		t.Fatalf("output limit error = %v, want ErrExceeded", err)
 	}
 }
+
+func TestConcurrentUploadsRespectActiveLimit(t *testing.T) {
+	database := openQuotaDB(t)
+	insertQuotaUser(t, database, "user-1")
+	m := newQuotaManager(t, database, func(c *config.Config) {
+		c.MaxActiveUploadsPerUser = 1
+	})
+
+	release, err := m.AcquireUpload("user-1", 10)
+	if err != nil {
+		t.Fatalf("first upload: %v", err)
+	}
+	if _, err := m.AcquireUpload("user-1", 10); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("second concurrent upload error = %v, want ErrExceeded", err)
+	}
+	release()
+	if release2, err := m.AcquireUpload("user-1", 10); err != nil {
+		t.Fatalf("upload after release: %v", err)
+	} else {
+		release2()
+	}
+}
+
+// TestQuotaManagerIsRaceFree is intended to be run with -race; it hammers the
+// in-memory reservation maps from many goroutines.
+func TestQuotaManagerIsRaceFree(t *testing.T) {
+	database := openQuotaDB(t)
+	insertQuotaUser(t, database, "user-1")
+	m := newQuotaManager(t, database, func(c *config.Config) {
+		c.MaxActiveUploadsPerUser = 4
+	})
+
+	done := make(chan struct{})
+	for i := 0; i < 16; i++ {
+		go func() {
+			defer func() { done <- struct{}{} }()
+			for j := 0; j < 50; j++ {
+				release, err := m.AcquireUpload("user-1", 1)
+				if err != nil {
+					continue
+				}
+				release()
+			}
+		}()
+	}
+	for i := 0; i < 16; i++ {
+		<-done
+	}
+}
+
+func TestCompletedJobOutputsCountTowardStorage(t *testing.T) {
+	database := openQuotaDB(t)
+	insertQuotaUser(t, database, "user-1")
+	addQuotaVideo(t, database, "v1", "user-1", 10)
+
+	jobs := db.NewJobStore(database)
+	job, err := jobs.CreateQueued("v1", `{"operations":[{"type":"flip","orientation":1}]}`)
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := jobs.ClaimNext(); err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if _, _, err := jobs.CompleteWithOutput(job.ID, "outputs/v1.mp4", 900, false, ""); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	m := newQuotaManager(t, database, func(c *config.Config) {
+		c.MaxStoredBytesPerUser = 1000
+	})
+	if _, err := m.AcquireUpload("user-1", 200); !errors.Is(err, ErrExceeded) {
+		t.Fatalf("storage check ignored job output: error = %v, want ErrExceeded", err)
+	}
+}

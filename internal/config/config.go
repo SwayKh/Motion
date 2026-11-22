@@ -45,6 +45,10 @@ type Config struct {
 	Retention       time.Duration
 	CleanupInterval time.Duration
 
+	// JobTimeout bounds a single FFmpeg processing job. A hung encoder is
+	// killed and the job fails instead of blocking a worker forever.
+	JobTimeout time.Duration
+
 	// Upload validation.
 	MaxUploadBytes     int64
 	MaxDurationSeconds float64
@@ -98,6 +102,7 @@ func Load() *Config {
 
 		Retention:       getDuration("RETENTION", 24*time.Hour),
 		CleanupInterval: getDuration("CLEANUP_INTERVAL", time.Hour),
+		JobTimeout:      getDuration("JOB_TIMEOUT", 30*time.Minute),
 
 		MaxUploadBytes:     getInt64("MAX_UPLOAD_BYTES", 150<<20),
 		MaxDurationSeconds: getFloat("MAX_DURATION_SECONDS", 300),
@@ -115,7 +120,7 @@ func Load() *Config {
 
 		RequireEmailVerification: getBool("REQUIRE_EMAIL_VERIFICATION", false),
 		EmailVerificationTTL:     getDuration("EMAIL_VERIFICATION_TTL", 24*time.Hour),
-		DevEmailOutbox:           getBool("DEV_EMAIL_OUTBOX", !strings.EqualFold(getEnv("APP_ENV", "development"), "production")),
+		DevEmailOutbox:           getBool("DEV_EMAIL_OUTBOX", false),
 	}
 
 	if cfg.TempDir == "" {
@@ -171,6 +176,9 @@ func (c *Config) Validate() error {
 	}
 	if c.Retention <= 0 || c.CleanupInterval <= 0 {
 		return fmt.Errorf("invalid retention/cleanup interval")
+	}
+	if c.JobTimeout <= 0 {
+		return fmt.Errorf("invalid JOB_TIMEOUT")
 	}
 	if c.EmailVerificationTTL <= 0 {
 		return fmt.Errorf("invalid EMAIL_VERIFICATION_TTL")

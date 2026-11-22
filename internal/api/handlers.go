@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"mime"
 	"net/http"
 	"os"
@@ -24,7 +25,9 @@ import (
 )
 
 const (
-	maxUploadSize      = 150 << 20
+	// multipartOverhead is added to the configured file limit so multipart
+	// boundaries and headers do not reject a file that is exactly at the limit.
+	multipartOverhead  = 1 << 20
 	maxProcessBodySize = 1 << 20
 )
 
@@ -75,12 +78,17 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 func UploadHandler(d *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
-		r.Body = http.MaxBytesReader(w, r.Body, maxUploadSize)
+
+		limit := d.Cfg.MaxUploadBytes
+		if limit <= 0 {
+			limit = 150 << 20
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, limit+multipartOverhead)
 
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				writeError(w, http.StatusRequestEntityTooLarge, "file exceeds the 150 MB limit")
+				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("file exceeds the %d MB limit", limit>>20))
 				return
 			}
 			writeError(w, http.StatusBadRequest, "invalid multipart upload")
@@ -130,6 +138,10 @@ func ProcessHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 			writeError(w, http.StatusNotFound, "video not found")
 			return
 		}
+		if video.IsImage() {
+			writeError(w, http.StatusBadRequest, "images can only be used in the timeline editor")
+			return
+		}
 
 		if _, err := os.Stat(video.OriginalPath); err != nil {
 			writeError(w, http.StatusConflict, "the original file is no longer available")
@@ -150,16 +162,8 @@ func ProcessHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 		}
 
 		// Referenced clips and audio tracks must belong to the same account.
-		for _, refID := range validation.ReferencedVideoIDs(id, req) {
-			ref, err := d.Videos.Get(refID)
-			if err != nil {
-				writeError(w, http.StatusBadRequest, "a referenced video is not available")
-				return
-			}
-			if !videoAccessible(ref, user) {
-				writeError(w, http.StatusBadRequest, "a referenced video is not available")
-				return
-			}
+		if !d.checkReferencedVideos(w, user, id, req) {
+			return
 		}
 
 		opsJSON, err := json.Marshal(req)
@@ -217,7 +221,8 @@ func ListJobsHandler(d *Deps) http.HandlerFunc {
 		} else if user != nil {
 			jobs, err = d.Jobs.ListByUser(user.ID)
 		} else {
-			jobs, err = d.Jobs.List(200)
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
 		if err != nil {
 			logger.Error.Printf("listing jobs: %v", err)
@@ -366,15 +371,11 @@ func GetVideoHandler(d *Deps) http.HandlerFunc {
 func ListVideosHandler(d *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
-		var (
-			videos []models.Video
-			err    error
-		)
-		if user != nil {
-			videos, err = d.Videos.ListByUser(user.ID)
-		} else {
-			videos, err = d.Videos.List()
+		if user == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
 		}
+		videos, err := d.Videos.ListByUser(user.ID)
 		if err != nil {
 			logger.Error.Printf("listing videos: %v", err)
 			writeError(w, http.StatusInternalServerError, "failed to load video library")
@@ -577,6 +578,9 @@ func serveStoredFile(w http.ResponseWriter, r *http.Request, d *Deps, path, name
 		name = filepath.Base(path)
 	}
 	name = filepath.Base(name)
+	// Authenticated media must not be retained by shared caches or survive a
+	// logout in a browser cache.
+	w.Header().Set("Cache-Control", "private, no-store")
 	disposition := "inline"
 	if download {
 		disposition = "attachment"
@@ -590,16 +594,43 @@ func serveStoredFile(w http.ResponseWriter, r *http.Request, d *Deps, path, name
 
 // videoAccessible reports whether a user may access a video. A nil user means
 // anonymous access is allowed (only reachable when auth is disabled).
-func videoAccessible(video *models.Video, user *models.User) bool {
-	if user == nil {
+// maxProjectsPerUser bounds stored edit and timeline projects so a single
+// account cannot fill SQLite with 1 MB documents.
+const maxProjectsPerUser = 100
+
+func projectQuotaExceeded(w http.ResponseWriter, count int) bool {
+	if count >= maxProjectsPerUser {
+		writeError(w, http.StatusTooManyRequests, "project limit reached; delete an old project first")
 		return true
+	}
+	return false
+}
+
+// checkReferencedVideos verifies that every asset referenced by concat or audio
+// operations belongs to the same account.
+func (d *Deps) checkReferencedVideos(w http.ResponseWriter, user *models.User, videoID string, req models.ProcessRequest) bool {
+	for _, refID := range validation.ReferencedVideoIDs(videoID, req) {
+		ref, err := d.Videos.Get(refID)
+		if err != nil || !videoAccessible(ref, user) {
+			writeError(w, http.StatusBadRequest, "a referenced video is not available")
+			return false
+		}
+	}
+	return true
+}
+
+func videoAccessible(video *models.Video, user *models.User) bool {
+	// Fail closed: every caller is behind auth middleware, so a missing user is
+	// a programming error and must never grant access.
+	if user == nil {
+		return false
 	}
 	return video != nil && video.UserID != nil && *video.UserID == user.ID
 }
 
 func (d *Deps) jobAccessible(jobID string, user *models.User) bool {
 	if user == nil {
-		return true
+		return false
 	}
 	var owned bool
 	_ = d.DB.QueryRow(`

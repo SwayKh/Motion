@@ -40,7 +40,7 @@ func issueVerificationEmail(database *sql.DB, cfg *config.Config, sender email.S
 	}
 
 	if sender != nil {
-		link := cfg.BaseURL + "/verify?token=" + token
+		link := cfg.BaseURL + "/verify.html#token=" + token
 		_ = sender.Send(
 			user.Email,
 			"Verify your Motion account",
@@ -51,11 +51,17 @@ func issueVerificationEmail(database *sql.DB, cfg *config.Config, sender email.S
 }
 
 // VerifyEmailHandler consumes a verification token and marks the owning account
-// verified.
-func VerifyEmailHandler(database *sql.DB) http.HandlerFunc {
+// verified. It is rate-limited per client IP because the endpoint is
+// unauthenticated and accepts an arbitrary token string.
+func VerifyEmailHandler(database *sql.DB, cfg *config.Config, limiter *rate.Limiter) http.HandlerFunc {
 	store := db.NewVerificationTokenStore(database)
 
 	return func(w http.ResponseWriter, r *http.Request) {
+		if limiter != nil && !limiter.Allow(rate.ClientIP(r, cfg.TrustedProxies)) {
+			writeError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+
 		var req struct {
 			Token string `json:"token"`
 		}

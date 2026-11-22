@@ -6,7 +6,24 @@ import (
 	"strings"
 
 	"github.com/SwayKh/Motion/internal/config"
+	"github.com/SwayKh/Motion/internal/rate"
 )
+
+// limitByIP rejects requests once the per-IP allowance is exhausted. It is used
+// for unauthenticated endpoints (verification) and for expensive authenticated
+// ones (uploads) so a single client cannot monopolise the server.
+func limitByIP(limiter *rate.Limiter, trustedProxies []string, next http.Handler) http.Handler {
+	if limiter == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !limiter.Allow(rate.ClientIP(r, trustedProxies)) {
+			writeError(w, http.StatusTooManyRequests, "too many requests")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
 
 func newCORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 	trusted := map[string]bool{}
@@ -47,7 +64,7 @@ func newCORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 			if trusted[norm] || trusted[origin] {
 				w.Header().Set("Access-Control-Allow-Origin", origin)
 				w.Header().Set("Vary", "Origin")
-				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+				w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
 				w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-CSRF-Token")
 				w.Header().Set("Access-Control-Allow-Credentials", "true")
 				if r.Method == http.MethodOptions {

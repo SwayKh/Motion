@@ -334,5 +334,9 @@ func parseTimestamp(s string) (time.Duration, error) {
 	if err != nil {
 		return 0, err
 	}
+	// Reject values that would overflow time.Duration (about 292 years).
+	if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 || seconds > 1e9 {
+		return 0, fmt.Errorf("timestamp out of range")
+	}
 	return time.Duration(seconds * float64(time.Second)), nil
 }

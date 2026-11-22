@@ -8,6 +8,7 @@
 package preview
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -19,11 +20,24 @@ import (
 type Manager struct {
 	dir   string
 	locks sync.Map // key -> *sync.Mutex
+	sem   chan struct{}
 }
 
-// New builds a Manager rooted at dir.
+// New builds a Manager rooted at dir. At most two preview generations run at
+// once so a burst of requests cannot spawn unbounded FFmpeg processes.
 func New(dir string) *Manager {
-	return &Manager{dir: dir}
+	return &Manager{dir: dir, sem: make(chan struct{}, 2)}
+}
+
+// Acquire reserves one of the global generation slots. The returned function
+// must be called when generation finishes.
+func (m *Manager) Acquire(ctx context.Context) (func(), error) {
+	select {
+	case m.sem <- struct{}{}:
+		return func() { <-m.sem }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // Dir returns the cache directory.
@@ -34,7 +48,7 @@ func (m *Manager) EnsureDir() error {
 	if m.dir == "" {
 		return fmt.Errorf("preview directory is not configured")
 	}
-	if err := os.MkdirAll(m.dir, 0o755); err != nil {
+	if err := os.MkdirAll(m.dir, 0o700); err != nil {
 		return fmt.Errorf("creating preview directory: %w", err)
 	}
 	return nil

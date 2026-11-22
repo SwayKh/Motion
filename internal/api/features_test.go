@@ -63,7 +63,7 @@ func newTestEnvWithConfig(t *testing.T, mutate func(*config.Config)) *testEnv {
 
 	store := db.NewVideoStore(database)
 	jobs := db.NewJobStore(database)
-	manager := job.NewManager(jobs, store, st, 2)
+	manager := job.NewManager(jobs, store, st, 2, 0)
 	server := httptest.NewServer(NewRouterWithConfig(database, manager, "", cfg, st))
 
 	t.Cleanup(func() {
@@ -163,7 +163,7 @@ func TestDeleteVideoRemovesFilesAndJobs(t *testing.T) {
 	if _, err := env.jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim job: %v", err)
 	}
-	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, false, ""); err != nil {
+	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, 16, false, ""); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 
@@ -221,7 +221,7 @@ func TestDeleteJobResetsVideo(t *testing.T) {
 	if _, err := env.jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim job: %v", err)
 	}
-	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, false, ""); err != nil {
+	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, 16, false, ""); err != nil {
 		t.Fatalf("complete job: %v", err)
 	}
 
@@ -344,7 +344,11 @@ func TestEmailVerificationFlow(t *testing.T) {
 		t.Fatal("new account reported as verified")
 	}
 
-	token := readOutboxToken(t, filepath.Join(env.dir, "outbox.log"))
+	outboxPath := filepath.Join(env.dir, "outbox.log")
+	token := readOutboxToken(t, outboxPath)
+	if data, err := os.ReadFile(outboxPath); err != nil || !strings.Contains(string(data), "/verify.html#token=") {
+		t.Fatalf("verification email does not link to the verify page: %s (err=%v)", data, err)
+	}
 
 	response, body = doRequest(t, http.MethodPost, env.url("/api/auth/verify"), fmt.Sprintf(`{"token":%q}`, token), "application/json")
 	if response.StatusCode != http.StatusOK {
@@ -381,4 +385,25 @@ func meEmailVerified(t *testing.T, body []byte) bool {
 	}
 	verified, _ := user["emailVerified"].(bool)
 	return verified
+}
+
+func TestResetEmailLinksToExistingPage(t *testing.T) {
+	env := newTestEnvWithConfig(t, func(cfg *config.Config) {
+		cfg.DevEmailOutbox = true
+	})
+	registerUser(t, env, "reset-link@example.com", "Sup3rSecret1")
+
+	response, body := doRequest(t, http.MethodPost, env.url("/api/auth/password/reset/request"),
+		`{"email":"reset-link@example.com"}`, "application/json")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("reset request = %d, body=%s", response.StatusCode, body)
+	}
+	outboxPath := filepath.Join(env.dir, "outbox.log")
+	data, err := os.ReadFile(outboxPath)
+	if err != nil {
+		t.Fatalf("read outbox: %v", err)
+	}
+	if !strings.Contains(string(data), "/reset.html#token=") {
+		t.Fatalf("reset email does not link to the reset page: %s", data)
+	}
 }

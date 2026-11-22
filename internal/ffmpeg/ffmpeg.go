@@ -13,6 +13,13 @@ import (
 	ffmpeg_go "github.com/u2takey/ffmpeg-go"
 )
 
+func init() {
+	// The library prints every compiled argv by default. That leaks user text
+	// overlays and file paths into logs, and the command line is already
+	// available to the logger when a job fails.
+	ffmpeg_go.LogCompiledCommand = false
+}
+
 type Orientation int
 
 const (
@@ -48,7 +55,7 @@ func NewProcessor(path string) *Processor {
 func NewProcessorWithAudio(path string, hasAudio bool) *Processor {
 	p := &Processor{
 		inputPath:    path,
-		inputArgs:    ffmpeg_go.KwArgs{},
+		inputArgs:    ffmpeg_go.KwArgs{"protocol_whitelist": "file"},
 		kwArgs:       ffmpeg_go.KwArgs{},
 		disableVideo: false,
 		hasAudio:     hasAudio,
@@ -396,7 +403,7 @@ func (p *Processor) OutputContext(ctx context.Context, path string) error {
 	// waiting on the child process.
 	var totalDuration float64
 	if p.progress != nil {
-		raw, err := p.GetMetadata()
+		raw, err := p.GetMetadataContext(ctx)
 		if err == nil {
 			meta, err := media.ExtractMetaData(raw)
 			if err == nil {

@@ -17,6 +17,7 @@ type Manager struct {
 	videos  *db.VideoStore
 	st      *storage.Manager
 	workers int
+	timeout time.Duration
 
 	ctx    context.Context
 	cancel context.CancelFunc
@@ -30,8 +31,9 @@ type Manager struct {
 
 // NewManager builds a job manager. The video store is used to load source
 // records (and to verify ownership of referenced clips/audio) and the storage
-// manager resolves and decrypts files.
-func NewManager(jobs *db.JobStore, videos *db.VideoStore, st *storage.Manager, workers int) *Manager {
+// manager resolves and decrypts files. A positive timeout bounds each job; a
+// hung FFmpeg process is killed and the job fails instead of occupying a worker.
+func NewManager(jobs *db.JobStore, videos *db.VideoStore, st *storage.Manager, workers int, timeout time.Duration) *Manager {
 	if workers < 1 {
 		workers = 1
 	}
@@ -44,6 +46,7 @@ func NewManager(jobs *db.JobStore, videos *db.VideoStore, st *storage.Manager, w
 		videos:         videos,
 		st:             st,
 		workers:        workers,
+		timeout:        timeout,
 		wake:           make(chan struct{}, workers),
 		jobCancels:     make(map[string]context.CancelFunc),
 		pendingCancels: make(map[string]struct{}),
@@ -151,7 +154,7 @@ func removeJobArtifacts(job *models.Job, st *storage.Manager) {
 			continue
 		}
 		seen[path] = struct{}{}
-		if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		if err := st.Remove(path); err != nil && !os.IsNotExist(err) {
 			logger.Error.Printf("removing job artifact job=%s path=%s err=%v", job.ID, path, err)
 		}
 	}

@@ -1,8 +1,12 @@
 package email
 
 import (
+	"crypto/tls"
 	"fmt"
+	"net"
 	"net/smtp"
+	"strings"
+	"time"
 )
 
 type Sender interface {
@@ -17,19 +21,74 @@ type SMTP struct {
 	From string
 }
 
+// sendTimeout bounds the whole SMTP conversation. A blackholed mail server must
+// not hang a registration or password-reset request.
+const sendTimeout = 20 * time.Second
+
 func (s *SMTP) Send(to, subject, body string) error {
 	if s.Host == "" {
 		return fmt.Errorf("smtp not configured")
 	}
-	addr := fmt.Sprintf("%s:%d", s.Host, s.Port)
-	auth := smtp.PlainAuth("", s.User, s.Pass, s.Host)
-	msg := []byte("From: " + s.From + "\r\n" +
+	addr := net.JoinHostPort(s.Host, fmt.Sprintf("%d", s.Port))
+
+	conn, err := net.DialTimeout("tcp", addr, sendTimeout)
+	if err != nil {
+		return fmt.Errorf("smtp dial: %w", err)
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(sendTimeout)); err != nil {
+		return fmt.Errorf("smtp deadline: %w", err)
+	}
+
+	client, err := smtp.NewClient(conn, s.Host)
+	if err != nil {
+		return fmt.Errorf("smtp client: %w", err)
+	}
+	defer client.Close()
+
+	if ok, _ := client.Extension("STARTTLS"); ok {
+		if err := client.StartTLS(&tls.Config{ServerName: s.Host, MinVersion: tls.VersionTLS12}); err != nil {
+			return fmt.Errorf("smtp starttls: %w", err)
+		}
+	}
+	if s.User != "" {
+		auth := smtp.PlainAuth("", s.User, s.Pass, s.Host)
+		if err := client.Auth(auth); err != nil {
+			return fmt.Errorf("smtp auth: %w", err)
+		}
+	}
+	if err := client.Mail(s.From); err != nil {
+		return fmt.Errorf("smtp mail from: %w", err)
+	}
+	if err := client.Rcpt(to); err != nil {
+		return fmt.Errorf("smtp rcpt: %w", err)
+	}
+	writer, err := client.Data()
+	if err != nil {
+		return fmt.Errorf("smtp data: %w", err)
+	}
+
+	msg := "From: " + s.From + "\r\n" +
 		"To: " + to + "\r\n" +
-		"Subject: " + subject + "\r\n" +
+		"Subject: " + sanitizeHeader(subject) + "\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n" +
-		body + "\r\n")
-	return smtp.SendMail(addr, auth, s.From, []string{to}, msg)
+		body + "\r\n"
+	if _, err := writer.Write([]byte(msg)); err != nil {
+		writer.Close()
+		return fmt.Errorf("smtp write: %w", err)
+	}
+	if err := writer.Close(); err != nil {
+		return fmt.Errorf("smtp close data: %w", err)
+	}
+	return client.Quit()
+}
+
+// sanitizeHeader prevents header injection through a subject line.
+func sanitizeHeader(value string) string {
+	value = strings.ReplaceAll(value, "\r", " ")
+	value = strings.ReplaceAll(value, "\n", " ")
+	return value
 }
 
 type DevNull struct{}

@@ -83,57 +83,77 @@ func requestWaveformBuckets(r *http.Request, duration float64) int {
 // ensureThumbnailStrip returns the cached filmstrip, generating and caching it
 // on first use. The source is decrypted to a scratch file only when generation
 // is actually required.
-func (d *Deps) ensureThumbnailStrip(ctx context.Context, video *models.Video, count, height int) (media.ThumbnailStrip, string, error) {
+func (d *Deps) ensureThumbnailStrip(ctx context.Context, video *models.Video, count, height int) (media.ThumbnailStrip, string, func(), error) {
+	noop := func() {}
 	count = media.ClampThumbnailCount(count)
 	if height <= 0 {
 		height = media.DefaultThumbnailHeight
 	}
 
 	path := d.Previews.StripPath(video.ID, count, height)
-	if strip, ok := probeStrip(path, count); ok {
-		return strip, path, nil
+	// Previews are derived plaintext. When encryption at rest is enabled they
+	// are generated per request and never written to the cache.
+	cacheEnabled := !d.Storage.EncryptionEnabled()
+
+	if cacheEnabled {
+		if strip, ok := probeStrip(path, count); ok {
+			return strip, path, noop, nil
+		}
+
+		unlock := d.Previews.Lock("strip:" + path)
+		defer unlock()
+
+		if strip, ok := probeStrip(path, count); ok {
+			return strip, path, noop, nil
+		}
 	}
 
-	unlock := d.Previews.Lock("strip:" + path)
-	defer unlock()
-
-	if strip, ok := probeStrip(path, count); ok {
-		return strip, path, nil
+	release, err := d.Previews.Acquire(ctx)
+	if err != nil {
+		return media.ThumbnailStrip{}, "", noop, err
 	}
+	defer release()
 
 	if err := d.Previews.EnsureDir(); err != nil {
-		return media.ThumbnailStrip{}, "", err
+		return media.ThumbnailStrip{}, "", noop, err
 	}
 
 	srcPath, cleanup, err := d.Storage.DecryptToTemp(video.OriginalPath, video.EncKey, video.Encrypted)
 	if err != nil {
-		return media.ThumbnailStrip{}, "", err
+		return media.ThumbnailStrip{}, "", noop, err
 	}
 	defer cleanup()
 
 	tmp, err := os.CreateTemp(d.Previews.Dir(), "strip-*.jpg")
 	if err != nil {
-		return media.ThumbnailStrip{}, "", err
+		return media.ThumbnailStrip{}, "", noop, err
 	}
 	tmpPath := tmp.Name()
 	if err := tmp.Close(); err != nil {
 		_ = os.Remove(tmpPath)
-		return media.ThumbnailStrip{}, "", err
+		return media.ThumbnailStrip{}, "", noop, err
 	}
-	defer os.Remove(tmpPath)
+	removeTemp := func() { _ = os.Remove(tmpPath) }
 
 	strip, err := media.GenerateThumbnailStrip(ctx, srcPath, tmpPath, video.Duration, count, height)
 	if err != nil {
-		return media.ThumbnailStrip{}, "", err
+		removeTemp()
+		return media.ThumbnailStrip{}, "", noop, err
+	}
+
+	if !cacheEnabled {
+		return strip, tmpPath, removeTemp, nil
 	}
 
 	if err := os.Rename(tmpPath, path); err != nil {
 		// A cross-device rename can fail; copy the bytes instead.
 		if copyErr := copyFile(tmpPath, path); copyErr != nil {
-			return media.ThumbnailStrip{}, "", err
+			removeTemp()
+			return media.ThumbnailStrip{}, "", noop, err
 		}
+		removeTemp()
 	}
-	return strip, path, nil
+	return strip, path, noop, nil
 }
 
 // probeStrip loads metadata for an existing cached filmstrip.
@@ -165,17 +185,26 @@ func probeStrip(path string, count int) (media.ThumbnailStrip, bool) {
 func (d *Deps) ensureWaveform(ctx context.Context, video *models.Video, buckets int) (waveformCache, error) {
 	buckets = media.ClampWaveformBuckets(buckets)
 	path := d.Previews.WaveformPath(video.ID, buckets)
+	cacheEnabled := !d.Storage.EncryptionEnabled()
 
-	if cached, ok := readWaveformCache(path); ok {
-		return cached, nil
+	if cacheEnabled {
+		if cached, ok := readWaveformCache(path); ok {
+			return cached, nil
+		}
+
+		unlock := d.Previews.Lock("wave:" + path)
+		defer unlock()
+
+		if cached, ok := readWaveformCache(path); ok {
+			return cached, nil
+		}
 	}
 
-	unlock := d.Previews.Lock("wave:" + path)
-	defer unlock()
-
-	if cached, ok := readWaveformCache(path); ok {
-		return cached, nil
+	release, err := d.Previews.Acquire(ctx)
+	if err != nil {
+		return waveformCache{}, err
 	}
+	defer release()
 
 	if err := d.Previews.EnsureDir(); err != nil {
 		return waveformCache{}, err
@@ -200,8 +229,10 @@ func (d *Deps) ensureWaveform(ctx context.Context, video *models.Video, buckets 
 		cache.Peaks = peaks
 	}
 
-	if payload, mErr := json.Marshal(cache); mErr == nil {
-		_ = os.WriteFile(path, payload, 0o644)
+	if cacheEnabled {
+		if payload, mErr := json.Marshal(cache); mErr == nil {
+			_ = os.WriteFile(path, payload, 0o600)
+		}
 	}
 	return cache, nil
 }
@@ -229,7 +260,8 @@ func ThumbnailsHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 		count := requestThumbnailCount(r, video.Duration)
-		strip, _, err := d.ensureThumbnailStrip(r.Context(), video, count, media.DefaultThumbnailHeight)
+		strip, _, cleanup, err := d.ensureThumbnailStrip(r.Context(), video, count, media.DefaultThumbnailHeight)
+		defer cleanup()
 		if err != nil {
 			logger.Error.Printf("generating thumbnails video=%s: %v", video.ID, err)
 			writeError(w, http.StatusUnprocessableEntity, "could not generate thumbnails for this video")
@@ -255,7 +287,8 @@ func ThumbnailSpriteHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 		count := requestThumbnailCount(r, video.Duration)
-		_, path, err := d.ensureThumbnailStrip(r.Context(), video, count, media.DefaultThumbnailHeight)
+		_, path, cleanup, err := d.ensureThumbnailStrip(r.Context(), video, count, media.DefaultThumbnailHeight)
+		defer cleanup()
 		if err != nil {
 			logger.Error.Printf("serving thumbnail sprite video=%s: %v", video.ID, err)
 			writeError(w, http.StatusUnprocessableEntity, "could not generate thumbnails for this video")
@@ -270,7 +303,7 @@ func ThumbnailSpriteHandler(d *Deps) http.HandlerFunc {
 		defer file.Close()
 
 		w.Header().Set("Content-Type", "image/jpeg")
-		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("Cache-Control", "private, no-store")
 		http.ServeContent(w, r, "thumbnails.jpg", time.Time{}, file)
 	}
 }
@@ -306,7 +339,7 @@ func copyFile(src, dst string) error {
 	}
 	defer in.Close()
 
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o644)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o600)
 	if err != nil {
 		return err
 	}

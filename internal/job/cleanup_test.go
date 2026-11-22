@@ -11,6 +11,7 @@ import (
 
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/preview"
 )
 
 type cleanupTestEnv struct {
@@ -267,7 +268,7 @@ func TestCleanupDeletesOnlyFullyExpiredVideos(t *testing.T) {
 	cancelledVideo := addCleanupVideo(t, env, "cancelled", models.StatusCancelled)
 	ageVideo(t, env, cancelledVideo.ID, old)
 
-	if err := cleanupExpired(env.videos, now, nil); err != nil {
+	if err := cleanupExpired(env.videos, now, nil, 24*time.Hour, nil); err != nil {
 		t.Fatalf("cleanup: %v", err)
 	}
 
@@ -377,7 +378,7 @@ func TestCleanupKeepsFilesWhenDatabaseDeleteFails(t *testing.T) {
 		t.Fatalf("create cleanup blocker: %v", err)
 	}
 
-	if err := cleanupExpired(env.videos, now, nil); err == nil {
+	if err := cleanupExpired(env.videos, now, nil, 24*time.Hour, nil); err == nil {
 		t.Fatal("cleanup succeeded despite database deletion failure")
 	}
 
@@ -395,7 +396,7 @@ func TestCleanupKeepsFilesWhenDatabaseDeleteFails(t *testing.T) {
 	if _, err := env.database.Exec("DROP TRIGGER block_cleanup"); err != nil {
 		t.Fatalf("drop cleanup blocker: %v", err)
 	}
-	if err := cleanupExpired(env.videos, now, nil); err != nil {
+	if err := cleanupExpired(env.videos, now, nil, 24*time.Hour, nil); err != nil {
 		t.Fatalf("cleanup after unblocking: %v", err)
 	}
 	requireCleanupVideoMissing(t, env, video.ID)
@@ -442,7 +443,7 @@ func TestCleanupConcurrentQueueAndDelete(t *testing.T) {
 	cleanupDone := make(chan error, 1)
 	go func() {
 		<-start
-		cleanupDone <- cleanupExpired(env.videos, now, nil)
+		cleanupDone <- cleanupExpired(env.videos, now, nil, 24*time.Hour, nil)
 	}()
 
 	close(start)
@@ -469,5 +470,70 @@ func TestCleanupConcurrentQueueAndDelete(t *testing.T) {
 		default:
 			t.Fatalf("queue %s failed: %v", result.videoID, result.err)
 		}
+	}
+}
+
+// TestCleanupHonoursConfiguredRetention verifies that RETENTION is actually
+// used: a video older than the configured window is removed even though it is
+// younger than the historical 24 hour default.
+func TestCleanupHonoursConfiguredRetention(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	now := time.Now()
+
+	video := addCleanupVideo(t, env, "short-retention", models.StatusCompleted)
+	ageVideo(t, env, video.ID, now.Add(-2*time.Hour))
+	jobs, err := env.jobs.ListForVideo(video.ID)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	for _, job := range jobs {
+		ageJob(t, env, job.ID, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	}
+
+	// Default 24h retention keeps a 2h-old video.
+	if err := cleanupExpired(env.videos, now, nil, 24*time.Hour, nil); err != nil {
+		t.Fatalf("cleanup with 24h retention: %v", err)
+	}
+	if _, err := env.videos.Get(video.ID); err != nil {
+		t.Fatalf("video was deleted before its retention window: %v", err)
+	}
+
+	// A one hour window removes it.
+	if err := cleanupExpired(env.videos, now, nil, time.Hour, nil); err != nil {
+		t.Fatalf("cleanup with 1h retention: %v", err)
+	}
+	if _, err := env.videos.Get(video.ID); err == nil {
+		t.Fatal("video survived a shorter retention window")
+	}
+}
+
+func TestCleanupRemovesPreviewCache(t *testing.T) {
+	env := newCleanupTestEnv(t)
+	now := time.Now()
+
+	video := addCleanupVideo(t, env, "preview-cleanup", models.StatusCompleted)
+	ageVideo(t, env, video.ID, now.Add(-2*time.Hour))
+	jobs, err := env.jobs.ListForVideo(video.ID)
+	if err != nil {
+		t.Fatalf("list jobs: %v", err)
+	}
+	for _, job := range jobs {
+		ageJob(t, env, job.ID, now.Add(-2*time.Hour), now.Add(-2*time.Hour))
+	}
+
+	previews := preview.New(filepath.Join(t.TempDir(), "previews"))
+	if err := previews.EnsureDir(); err != nil {
+		t.Fatalf("ensure preview dir: %v", err)
+	}
+	cachePath := previews.StripPath(video.ID, 12, 72)
+	if err := os.WriteFile(cachePath, []byte("cache"), 0o600); err != nil {
+		t.Fatalf("write preview cache: %v", err)
+	}
+
+	if err := cleanupExpired(env.videos, now, nil, time.Hour, previews); err != nil {
+		t.Fatalf("cleanup: %v", err)
+	}
+	if _, err := os.Stat(cachePath); !os.IsNotExist(err) {
+		t.Fatalf("preview cache survived cleanup: %v", err)
 	}
 }

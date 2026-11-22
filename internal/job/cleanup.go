@@ -2,40 +2,49 @@ package job
 
 import (
 	"errors"
-	"os"
 	"time"
 
 	"github.com/SwayKh/Motion/internal/db"
 	"github.com/SwayKh/Motion/internal/logger"
 	"github.com/SwayKh/Motion/internal/models"
+	"github.com/SwayKh/Motion/internal/preview"
 	"github.com/SwayKh/Motion/internal/storage"
 )
 
 const (
-	cleanupInterval  = time.Hour
-	cleanupRetention = 24 * time.Hour
+	defaultCleanupInterval  = time.Hour
+	defaultCleanupRetention = 24 * time.Hour
 )
 
-func StartCleaner(store *db.VideoStore, st *storage.Manager) {
+func StartCleaner(store *db.VideoStore, st *storage.Manager, retention, interval time.Duration, previews *preview.Manager) {
 	if st == nil {
 		st = storage.Default()
 	}
-	ticker := time.NewTicker(cleanupInterval)
+	if interval <= 0 {
+		interval = defaultCleanupInterval
+	}
+	if retention <= 0 {
+		retention = defaultCleanupRetention
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 
 	for range ticker.C {
-		if err := cleanupExpired(store, time.Now(), st); err != nil {
+		if err := cleanupExpired(store, time.Now(), st, retention, previews); err != nil {
 			logger.Error.Printf("cleanup failed err=%v", err)
 		}
 	}
 }
 
-func cleanupExpired(store *db.VideoStore, now time.Time, st *storage.Manager) error {
+func cleanupExpired(store *db.VideoStore, now time.Time, st *storage.Manager, retention time.Duration, previews *preview.Manager) error {
 	if st == nil {
 		st = storage.Default()
 	}
+	if retention <= 0 {
+		retention = defaultCleanupRetention
+	}
 	logger.Info.Println("cleanup started")
-	expiredBefore := now.Add(-cleanupRetention)
+	expiredBefore := now.Add(-retention)
 
 	videos, err := store.ListExpiredVideos(expiredBefore)
 	if err != nil {
@@ -61,18 +70,21 @@ func cleanupExpired(store *db.VideoStore, now time.Time, st *storage.Manager) er
 				OutputPath: cleanupJob.OutputPath,
 			}, st)
 		}
-		removeFile(target.OriginalPath, target.VideoID, "upload")
-		removeFile(target.OutputPath, target.VideoID, "output")
+		removeFile(target.OriginalPath, target.VideoID, "upload", st)
+		removeFile(target.OutputPath, target.VideoID, "output", st)
+		if previews != nil {
+			previews.RemoveForVideo(target.VideoID)
+		}
 	}
 
 	return errors.Join(cleanupErrors...)
 }
 
-func removeFile(path, videoID, kind string) {
+func removeFile(path, videoID, kind string, st *storage.Manager) {
 	if path == "" {
 		return
 	}
-	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+	if err := st.Remove(path); err != nil {
 		logger.Error.Printf("cleanup delete %s failed video=%s err=%v", kind, videoID, err)
 	}
 }

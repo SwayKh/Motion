@@ -72,6 +72,18 @@ func CreateEditProjectHandler(d *Deps) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !d.checkReferencedVideos(w, user, req.VideoID, req.Request) {
+			return
+		}
+
+		existing, err := d.Projects.List(user.ID)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to load edit projects")
+			return
+		}
+		if projectQuotaExceeded(w, len(existing)) {
+			return
+		}
 
 		project := &models.EditProject{
 			UserID:  user.ID,
@@ -171,6 +183,9 @@ func UpdateEditProjectHandler(d *Deps) http.HandlerFunc {
 			}
 			if err := validation.ValidateProcessRequest(video, req.Request); err != nil {
 				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if !d.checkReferencedVideos(w, user, project.VideoID, req.Request) {
 				return
 			}
 			project.Request = req.Request

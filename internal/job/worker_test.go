@@ -20,6 +20,7 @@ func openRecoveryFixture(t *testing.T) (*db.JobStore, *db.VideoStore, *sql.DB, s
 	t.Helper()
 
 	dir := t.TempDir()
+	t.Chdir(dir)
 	database, err := db.Open(filepath.Join(dir, "app.db"))
 	if err != nil {
 		t.Fatalf("open test database: %v", err)
@@ -62,7 +63,10 @@ func TestRecoverInterruptedJobs(t *testing.T) {
 	if _, err := jobs.ClaimNext(); err != nil {
 		t.Fatalf("claim valid job: %v", err)
 	}
-	artifact := filepath.Join(dir, "partial.mp4")
+	if err := os.MkdirAll(filepath.Join(dir, "outputs"), 0o755); err != nil {
+		t.Fatalf("create outputs dir: %v", err)
+	}
+	artifact := filepath.Join(dir, "outputs", "partial.mp4")
 	if err := os.WriteFile(artifact, []byte("partial"), 0o600); err != nil {
 		t.Fatalf("write partial output: %v", err)
 	}
@@ -111,7 +115,7 @@ func TestRecoverInterruptedJobs(t *testing.T) {
 		t.Fatalf("request cancellation: %v", err)
 	}
 
-	manager := NewManager(jobs, videos, nil, 1)
+	manager := NewManager(jobs, videos, nil, 1, 0)
 	if err := manager.Recover(); err != nil {
 		t.Fatalf("recover jobs: %v", err)
 	}

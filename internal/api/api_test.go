@@ -51,7 +51,7 @@ func newTestEnv(t *testing.T) *testEnv {
 
 	store := db.NewVideoStore(database)
 	jobs := db.NewJobStore(database)
-	manager := job.NewManager(jobs, store, nil, 2)
+	manager := job.NewManager(jobs, store, nil, 2, 0)
 	server := httptest.NewServer(NewRouter(database, manager, ""))
 
 	t.Cleanup(func() {

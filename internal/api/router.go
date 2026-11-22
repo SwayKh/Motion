@@ -32,6 +32,7 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 	regLimiter := rate.New(cfg.RateLimitRegister, time.Minute)
 	resetLimiter := rate.New(cfg.RateLimitReset, time.Hour)
 	verifyLimiter := rate.New(cfg.RateLimitVerify, time.Hour)
+	uploadLimiter := rate.New(cfg.RateLimitUpload, time.Minute)
 
 	var sender email.Sender = &email.DevNull{}
 	switch {
@@ -59,9 +60,12 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 	mux.HandleFunc("POST /api/auth/logout", LogoutHandler(database, cfg))
 	mux.HandleFunc("POST /api/auth/password/reset/request", RequestPasswordResetHandler(database, cfg, resetLimiter, sender))
 	mux.HandleFunc("POST /api/auth/password/reset", ResetPasswordHandler(database, cfg))
-	mux.HandleFunc("POST /api/auth/verify", VerifyEmailHandler(database))
+	mux.HandleFunc("POST /api/auth/verify", VerifyEmailHandler(database, cfg, verifyLimiter))
 	mux.HandleFunc("GET /api/auth/csrf", func(w http.ResponseWriter, r *http.Request) {
-		ensureCSRFToken(w, cfg.SecureCookies)
+		if _, err := ensureCSRFToken(w, cfg.SecureCookies); err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to issue csrf token")
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 
@@ -73,7 +77,7 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 	// Protected video/job endpoints. RequireVerified is a no-op unless email
 	// verification is enabled.
 	mux.Handle("GET /videos", authMw(verified(http.HandlerFunc(ListVideosHandler(deps)))))
-	mux.Handle("POST /upload", authMw(verified(http.HandlerFunc(UploadHandler(deps)))))
+	mux.Handle("POST /upload", authMw(verified(limitByIP(uploadLimiter, cfg.TrustedProxies, UploadHandler(deps)))))
 	mux.Handle("GET /videos/{id}", authMw(verified(http.HandlerFunc(GetVideoHandler(deps)))))
 	mux.Handle("GET /videos/{id}/original", authMw(verified(http.HandlerFunc(OriginalHandler(deps)))))
 	mux.Handle("GET /videos/{id}/output", authMw(verified(http.HandlerFunc(OutputHandler(deps)))))
@@ -90,7 +94,7 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 
 	// Also support API prefixed routes for the new frontend.
 	mux.Handle("GET /api/videos", authMw(verified(http.HandlerFunc(ListVideosHandler(deps)))))
-	mux.Handle("POST /api/upload", authMw(verified(http.HandlerFunc(UploadHandler(deps)))))
+	mux.Handle("POST /api/upload", authMw(verified(limitByIP(uploadLimiter, cfg.TrustedProxies, UploadHandler(deps)))))
 	mux.Handle("GET /api/videos/{id}", authMw(verified(http.HandlerFunc(GetVideoHandler(deps)))))
 	mux.Handle("GET /api/videos/{id}/original", authMw(verified(http.HandlerFunc(OriginalHandler(deps)))))
 	mux.Handle("GET /api/videos/{id}/output", authMw(verified(http.HandlerFunc(OutputHandler(deps)))))
@@ -128,7 +132,7 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 	mux.Handle("POST /api/timeline/render", authMw(verified(http.HandlerFunc(RenderTimelineHandler(deps, manager)))))
 
 	var handler http.Handler = mux
-	handler = CSRFMiddleware(cfg.SecureCookies)(handler)
+	handler = CSRFMiddleware(cfg)(handler)
 	handler = optAuthMw(handler) // make user available if logged in
 	handler = SecurityHeaders(handler)
 	handler = newCORSMiddleware(cfg)(handler)

@@ -149,6 +149,9 @@ func RegisterHandler(database *sql.DB, cfg *config.Config, regLimiter *rate.Limi
 func LoginHandler(database *sql.DB, cfg *config.Config, loginLimiter *rate.Limiter) http.HandlerFunc {
 	userStore := db.NewUserStore(database)
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
+	// A real bcrypt hash used to equalise timing when the account does not
+	// exist, so login cannot be used to enumerate email addresses.
+	dummyHash, _ := auth.HashPassword("motion-dummy-password-1")
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		if loginLimiter != nil {
@@ -170,15 +173,15 @@ func LoginHandler(database *sql.DB, cfg *config.Config, loginLimiter *rate.Limit
 		norm := auth.NormalizeEmail(req.Email)
 		user, err := userStore.GetByNormalizedEmail(norm)
 		if err != nil {
-			// Generic error
-			writeError(w, http.StatusUnauthorized, "invalid email or password")
-			return
-		}
-		if user.Status != models.UserStatusActive {
+			_ = auth.CheckPassword(req.Password, dummyHash)
 			writeError(w, http.StatusUnauthorized, "invalid email or password")
 			return
 		}
 		if err := auth.CheckPassword(req.Password, user.PasswordHash); err != nil {
+			writeError(w, http.StatusUnauthorized, "invalid email or password")
+			return
+		}
+		if user.Status != models.UserStatusActive {
 			writeError(w, http.StatusUnauthorized, "invalid email or password")
 			return
 		}
@@ -333,7 +336,7 @@ func RequestPasswordResetHandler(database *sql.DB, cfg *config.Config, resetLimi
 				_ = resetStore.Create(reset)
 				// Try to send email if configured
 				if sender != nil {
-					_ = sender.Send(user.Email, "Password reset", "Use this token to reset your password: "+token+"\nOr visit: "+cfg.BaseURL+"/reset?token="+token)
+					_ = sender.Send(user.Email, "Password reset", "Use this token to reset your password: "+token+"\nOr visit: "+cfg.BaseURL+"/reset.html#token="+token)
 				}
 				// In dev/test without email, do NOT expose token in API response
 			}
