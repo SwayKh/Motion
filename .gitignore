@@ -1,84 +1,57 @@
-# If you prefer the allow list template instead of the deny list, see community template:
-# https://github.com/github/gitignore/blob/main/community/Golang/Go.AllowList.gitignore
-#
-# Binaries for programs and plugins
+# Binaries and build output
+/motion
+/VideoProject
 *.exe
 *.exe~
 *.dll
 *.so
 *.dylib
-
-# Test binary, built with `go test -c`
 *.test
-
-# Code coverage profiles and other test artifacts
 *.out
 coverage.*
 *.coverprofile
 profile.cov
 
-# Dependency directories (remove the comment below to include it)
-# vendor/
-
-# Go workspace file
+# Go workspace files
 go.work
 go.work.sum
 
-# env file
+# Environment files
 .env
+.env.*
+!.env.example
 
-# Editor/IDE
-# .idea/
-# .vscode/
-
-UI/
-output/
-example*
-testing*
-
-*.db*
-*.mp4
-*.mp3
-
-# Motion runtime data
-uploads/
-outputs/
-data/
+# Runtime data (default locations)
+/data/
+/uploads/
+/outputs/
 *.db
 *.db-wal
 *.db-shm
-
-# Env files
-.env
-.env.local
-
-# Logs
 *.log
+*.mp4
+*.mp3
+*.mov
+*.mkv
+*.webm
+*.avi
+*.tmp
+*.pid
 
-# macOS
-.DS_Store
-
-# Node
-node_modules/
-
-# Binaries
-VideoProject
-*.exe
-# Backups
-*.bak
-web/*.bak
-
-# Local AI-session notes and reports (kept in the working tree, not published)
-/SESSION_REPORTS/
-/FINAL_REPORT.md
-/IMPLEMENTATION_PLAN.md
-/IMPLEMENTATION_PROGRESS.md
-/MOTION_HANDOFF.md
+# Local notes
 /TODO.txt
-/docs/audit-report.md
 
-
-# Playwright browser tests
+# Node and browser-test artifacts
+node_modules/
 test-results/
 playwright-report/
 blob-report/
+
+# Editors and OS files
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+*.bak
+*.swp
+*.swo

@@ -1,34 +1,44 @@
 .git
 .gitignore
-.DS_Store
-*.md
-!README.md
-VideoProject
-*.exe
-*.test
-*.out
+.dockerignore
 .env
-.env.local
+.env.*
+.env.example
+
+# Documentation and local development files
+*.md
+docs/
+tests/
+scripts/
+package.json
+package-lock.json
+playwright.config.js
+TODO.txt
+
+# Runtime data and generated media
 data/
 uploads/
 outputs/
 *.db
 *.db-wal
 *.db-shm
-node_modules/
-web/*.bak
-IMPLEMENTATION_PLAN.md
-ProjectSpec.md
-UI/
-output/
-example*
-testing*
+*.log
+*.mp4
+*.mp3
+*.mov
+*.mkv
+*.webm
+*.avi
+*.tmp
+*.pid
 
-# Browser test tooling and artifacts
-tests/
+# Build and test artifacts
+node_modules/
 test-results/
 playwright-report/
 blob-report/
-package.json
-package-lock.json
-playwright.config.js
+*.exe
+*.exe~
+*.test
+*.out
+*.bak
