@@ -14,11 +14,12 @@ type Sender interface {
 }
 
 type SMTP struct {
-	Host string
-	Port int
-	User string
-	Pass string
-	From string
+	Host       string
+	Port       int
+	User       string
+	Pass       string
+	From       string
+	RequireTLS bool
 }
 
 // sendTimeout bounds the whole SMTP conversation. A blackholed mail server must
@@ -28,6 +29,9 @@ const sendTimeout = 20 * time.Second
 func (s *SMTP) Send(to, subject, body string) error {
 	if s.Host == "" {
 		return fmt.Errorf("smtp not configured")
+	}
+	if strings.ContainsAny(to, "\r\n") || strings.ContainsAny(s.From, "\r\n") {
+		return fmt.Errorf("smtp address contains a newline")
 	}
 	addr := net.JoinHostPort(s.Host, fmt.Sprintf("%d", s.Port))
 
@@ -50,6 +54,8 @@ func (s *SMTP) Send(to, subject, body string) error {
 		if err := client.StartTLS(&tls.Config{ServerName: s.Host, MinVersion: tls.VersionTLS12}); err != nil {
 			return fmt.Errorf("smtp starttls: %w", err)
 		}
+	} else if s.RequireTLS {
+		return fmt.Errorf("smtp server does not support STARTTLS")
 	}
 	if s.User != "" {
 		auth := smtp.PlainAuth("", s.User, s.Pass, s.Host)
@@ -68,8 +74,8 @@ func (s *SMTP) Send(to, subject, body string) error {
 		return fmt.Errorf("smtp data: %w", err)
 	}
 
-	msg := "From: " + s.From + "\r\n" +
-		"To: " + to + "\r\n" +
+	msg := "From: " + sanitizeHeader(s.From) + "\r\n" +
+		"To: " + sanitizeHeader(to) + "\r\n" +
 		"Subject: " + sanitizeHeader(subject) + "\r\n" +
 		"MIME-Version: 1.0\r\n" +
 		"Content-Type: text/plain; charset=\"utf-8\"\r\n\r\n" +

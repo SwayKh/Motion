@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -54,7 +55,7 @@ func NewDeps(database *sql.DB, st *storage.Manager, cfg *config.Config) *Deps {
 		st = storage.Default()
 	}
 	if cfg == nil {
-		cfg = config.Load()
+		cfg = config.MustLoad()
 	}
 	videos := db.NewVideoStore(database)
 	quotas := quota.New(database, cfg)
@@ -78,6 +79,77 @@ func HealthHandler(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// ReadyHandler is the readiness check used by container orchestration. Liveness
+// only proves the process is accepting connections; readiness also proves the
+// database and storage are usable, so a container with a broken volume or
+// database is not reported healthy.
+func ReadyHandler(d *Deps) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 3*time.Second)
+		defer cancel()
+
+		if d == nil || d.DB == nil || d.Storage == nil {
+			writeError(w, http.StatusServiceUnavailable, "application is not ready")
+			return
+		}
+		if err := d.DB.PingContext(ctx); err != nil {
+			logger.Error.Printf("readiness database check failed: %v", err)
+			writeError(w, http.StatusServiceUnavailable, "database is unavailable")
+			return
+		}
+		if !d.Storage.EncryptionEnabled() {
+			encrypted, err := db.CountEncryptedMedia(d.DB)
+			if err != nil {
+				logger.Error.Printf("readiness encryption check failed: %v", err)
+				writeError(w, http.StatusServiceUnavailable, "could not verify encryption state")
+				return
+			}
+			if encrypted > 0 {
+				logger.Error.Printf("readiness failed: %d encrypted media record(s) exist but MOTION_ENCRYPTION_KEY is not configured", encrypted)
+				writeError(w, http.StatusServiceUnavailable, "encryption key is not configured for existing encrypted media")
+				return
+			}
+		} else if wrapped, ok, err := db.FirstEncryptedKey(d.DB); err != nil {
+			logger.Error.Printf("readiness encryption key check failed: %v", err)
+			writeError(w, http.StatusServiceUnavailable, "could not verify encryption state")
+			return
+		} else if ok {
+			if err := d.Storage.ValidateWrappedKey(wrapped); err != nil {
+				logger.Error.Printf("readiness failed: MOTION_ENCRYPTION_KEY cannot unwrap existing media: %v", err)
+				writeError(w, http.StatusServiceUnavailable, "encryption key does not match existing media")
+				return
+			}
+		}
+		for _, dir := range []string{d.Storage.UploadDir(), d.Storage.OutputDir(), d.Storage.TempDir()} {
+			if dir == "" {
+				continue
+			}
+			info, err := os.Stat(dir)
+			if err != nil || !info.IsDir() {
+				logger.Error.Printf("readiness storage check failed dir=%s err=%v", dir, err)
+				writeError(w, http.StatusServiceUnavailable, "storage is unavailable")
+				return
+			}
+			probe, err := os.CreateTemp(dir, "motion-ready-*")
+			if err != nil {
+				logger.Error.Printf("readiness write check failed dir=%s err=%v", dir, err)
+				writeError(w, http.StatusServiceUnavailable, "storage is not writable")
+				return
+			}
+			probePath := probe.Name()
+			closeErr := probe.Close()
+			removeErr := os.Remove(probePath)
+			if closeErr != nil || removeErr != nil {
+				logger.Error.Printf("readiness cleanup failed dir=%s close=%v remove=%v", dir, closeErr, removeErr)
+				writeError(w, http.StatusServiceUnavailable, "storage is not writable")
+				return
+			}
+		}
+
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	}
+}
+
 func UploadHandler(d *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
@@ -89,6 +161,9 @@ func UploadHandler(d *Deps) http.HandlerFunc {
 		r.Body = http.MaxBytesReader(w, r.Body, limit+multipartOverhead)
 
 		if err := r.ParseMultipartForm(32 << 20); err != nil {
+			if r.MultipartForm != nil {
+				_ = r.MultipartForm.RemoveAll()
+			}
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
 				writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("file exceeds the %d MB limit", limit>>20))
@@ -197,6 +272,10 @@ func ProcessHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 			d.Cfg.MaxGlobalConcurrentJobs,
 			d.Cfg.MaxOutputsPerUser,
 		)
+		if errors.Is(err, db.ErrVideoNotFound) {
+			writeError(w, http.StatusNotFound, "video not found")
+			return
+		}
 		if errors.Is(err, db.ErrActiveJob) {
 			writeError(w, http.StatusConflict, "video already has an active job")
 			return
@@ -226,25 +305,24 @@ func ProcessHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 func ListJobsHandler(d *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
+		if user == nil {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
 		var (
 			jobs []models.Job
 			err  error
 		)
 
 		if videoID := r.URL.Query().Get("videoId"); videoID != "" {
-			if user != nil {
-				video, verr := d.Videos.Get(videoID)
-				if verr != nil || !videoAccessible(video, user) {
-					writeError(w, http.StatusNotFound, "video not found")
-					return
-				}
+			video, verr := d.Videos.Get(videoID)
+			if verr != nil || !videoAccessible(video, user) {
+				writeError(w, http.StatusNotFound, "video not found")
+				return
 			}
 			jobs, err = d.Jobs.ListForVideo(videoID)
-		} else if user != nil {
-			jobs, err = d.Jobs.ListByUser(user.ID)
 		} else {
-			writeError(w, http.StatusUnauthorized, "unauthorized")
-			return
+			jobs, err = d.Jobs.ListByUser(user.ID)
 		}
 		if err != nil {
 			logger.Error.Printf("listing jobs: %v", err)
@@ -502,37 +580,38 @@ func DeleteVideoHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		jobs, err := d.Jobs.ListForVideo(id)
+		target, err := d.Videos.DeleteForUser(id, user.ID)
+		if errors.Is(err, db.ErrVideoNotFound) {
+			writeError(w, http.StatusNotFound, "video not found")
+			return
+		}
+		if errors.Is(err, db.ErrActiveJob) {
+			writeError(w, http.StatusConflict, "cancel the active job before deleting this video")
+			return
+		}
 		if err != nil {
-			logger.Error.Printf("loading jobs for deletion video=%s: %v", id, err)
-			writeError(w, http.StatusInternalServerError, "failed to delete video")
-			return
-		}
-		for i := range jobs {
-			if models.IsActiveJobStatus(jobs[i].Status) {
-				writeError(w, http.StatusConflict, "cancel the active job before deleting this video")
-				return
-			}
-		}
-
-		for i := range jobs {
-			job.RemoveArtifacts(&jobs[i], d.Storage)
-		}
-		_ = d.Storage.Remove(video.OriginalPath)
-		_ = d.Storage.Remove(video.OutputPath)
-		if d.Previews != nil {
-			d.Previews.RemoveForVideo(id)
-		}
-
-		if err := d.Jobs.DeleteForVideo(id); err != nil {
-			logger.Error.Printf("deleting jobs for video=%s: %v", id, err)
-			writeError(w, http.StatusInternalServerError, "failed to delete video")
-			return
-		}
-		if err := d.Videos.Delete(id); err != nil {
 			logger.Error.Printf("deleting video=%s: %v", id, err)
 			writeError(w, http.StatusInternalServerError, "failed to delete video")
 			return
+		}
+
+		// The database is authoritative and the delete is already committed.
+		// File cleanup is best effort: a failure leaves an orphaned file, not a
+		// row that points at a missing one.
+		for i := range target.Jobs {
+			job.RemoveArtifacts(&models.Job{
+				ID:         target.Jobs[i].ID,
+				OutputPath: target.Jobs[i].OutputPath,
+			}, d.Storage)
+		}
+		if err := d.Storage.Remove(target.OriginalPath); err != nil && !os.IsNotExist(err) {
+			logger.Error.Printf("removing original for deleted video=%s: %v", id, err)
+		}
+		if err := d.Storage.Remove(target.OutputPath); err != nil && !os.IsNotExist(err) {
+			logger.Error.Printf("removing output for deleted video=%s: %v", id, err)
+		}
+		if d.Previews != nil {
+			d.Previews.RemoveForVideo(id)
 		}
 
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -564,12 +643,18 @@ func DeleteJobHandler(d *Deps) http.HandlerFunc {
 			return
 		}
 
-		job.RemoveArtifacts(jobRecord, d.Storage)
 		if err := d.Jobs.DeleteAndResetVideo(id); err != nil {
+			if errors.Is(err, db.ErrJobNotFound) {
+				writeError(w, http.StatusNotFound, "job not found")
+				return
+			}
 			logger.Error.Printf("deleting job=%s: %v", id, err)
 			writeError(w, http.StatusInternalServerError, "failed to delete job")
 			return
 		}
+		// Only remove the output after the row is gone. If the database delete
+		// fails, the job and its file remain consistent and retryable.
+		job.RemoveArtifacts(jobRecord, d.Storage)
 
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	}

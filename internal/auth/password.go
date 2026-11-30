@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"net/mail"
 	"strings"
 	"unicode"
 
@@ -53,15 +54,27 @@ func ValidateEmail(email string) bool {
 	if email == "" || len(email) > 254 {
 		return false
 	}
-	if !strings.Contains(email, "@") {
+	// Reject control characters and whitespace before parsing. Besides being
+	// invalid in a bare address, CR/LF here would allow SMTP header injection
+	// when the address is interpolated into a message.
+	for _, r := range email {
+		if r < 0x20 || r == 0x7f || unicode.IsSpace(r) {
+			return false
+		}
+	}
+	if strings.ContainsAny(email, "<>,;") {
 		return false
 	}
 	parts := strings.Split(email, "@")
-	if len(parts) != 2 {
+	if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
 		return false
 	}
-	if parts[0] == "" || parts[1] == "" || !strings.Contains(parts[1], ".") {
+	if strings.HasPrefix(parts[0], ".") || strings.HasSuffix(parts[0], ".") || strings.Contains(parts[0], "..") {
 		return false
 	}
-	return true
+	if !strings.Contains(parts[1], ".") || strings.HasPrefix(parts[1], ".") || strings.HasSuffix(parts[1], ".") {
+		return false
+	}
+	addr, err := mail.ParseAddress(email)
+	return err == nil && addr.Address == email
 }

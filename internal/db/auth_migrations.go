@@ -54,6 +54,34 @@ func migrateAuth(tx *sql.Tx) error {
 			return err
 		}
 	}
+	// Older databases may predate one or more of these columns even though the
+	// table itself exists. Add them before later migrations use them.
+	columns := []struct {
+		column string
+		decl   string
+	}{
+		{"role", "TEXT NOT NULL DEFAULT 'user'"},
+		{"status", "TEXT NOT NULL DEFAULT 'active'"},
+		{"email_verified", "INTEGER NOT NULL DEFAULT 0"},
+		{"email_verified_at", "DATETIME"},
+		{"created_at", "DATETIME"},
+		{"updated_at", "DATETIME"},
+	}
+	for _, column := range columns {
+		if err := ensureColumn(tx, "users", column.column, column.decl); err != nil {
+			return err
+		}
+	}
+	if _, err := tx.Exec(`
+		UPDATE users
+		SET role = COALESCE(NULLIF(role, ''), 'user'),
+		    status = COALESCE(NULLIF(status, ''), 'active'),
+		    email_verified = COALESCE(email_verified, 0),
+		    created_at = COALESCE(created_at, CURRENT_TIMESTAMP),
+		    updated_at = COALESCE(updated_at, CURRENT_TIMESTAMP)
+	`); err != nil {
+		return err
+	}
 	return nil
 }
 

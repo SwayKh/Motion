@@ -360,6 +360,85 @@ func (s *VideoStore) Delete(id string) error {
 	return nil
 }
 
+// DeleteForUser removes a video and its job history in one transaction and
+// returns the file paths that the caller may remove afterwards. It refuses to
+// delete while an active job exists, re-checking inside the transaction so a
+// job queued after the handler's initial read cannot be orphaned. Database
+// rows are committed before any file is removed; a failed delete therefore
+// leaves both rows and files intact.
+func (s *VideoStore) DeleteForUser(id, userID string) (*CleanupTarget, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return nil, fmt.Errorf("starting deletion of video %s: %w", id, err)
+	}
+	defer tx.Rollback()
+
+	var (
+		target     CleanupTarget
+		outputPath sql.NullString
+	)
+	err = tx.QueryRow(`
+		SELECT original_path, output_path
+		FROM videos
+		WHERE id = ? AND user_id = ?
+	`, id, userID).Scan(&target.OriginalPath, &outputPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrVideoNotFound
+	}
+	if err != nil {
+		return nil, fmt.Errorf("loading video %s for deletion: %w", id, err)
+	}
+	target.VideoID = id
+	target.OutputPath = outputPath.String
+
+	rows, err := tx.Query(`
+		SELECT id, COALESCE(output_path, ''), status
+		FROM jobs
+		WHERE video_id = ?
+	`, id)
+	if err != nil {
+		return nil, fmt.Errorf("loading jobs for video %s: %w", id, err)
+	}
+	for rows.Next() {
+		var (
+			job    CleanupJob
+			status string
+		)
+		if err := rows.Scan(&job.ID, &job.OutputPath, &status); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("scanning jobs for video %s: %w", id, err)
+		}
+		if models.IsActiveJobStatus(status) {
+			rows.Close()
+			return nil, ErrActiveJob
+		}
+		target.Jobs = append(target.Jobs, job)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("listing jobs for video %s: %w", id, err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, fmt.Errorf("closing jobs for video %s: %w", id, err)
+	}
+
+	result, err := tx.Exec(`DELETE FROM videos WHERE id = ? AND user_id = ?`, id, userID)
+	if err != nil {
+		return nil, fmt.Errorf("deleting video %s: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return nil, fmt.Errorf("checking deletion of video %s: %w", id, err)
+	}
+	if affected != 1 {
+		return nil, ErrVideoNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("committing deletion of video %s: %w", id, err)
+	}
+	return &target, nil
+}
+
 func (s *VideoStore) ListProcessing() ([]models.Video, error) {
 	rows, err := s.db.Query(`
 		SELECT `+videoColumns+`

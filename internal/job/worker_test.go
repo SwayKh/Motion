@@ -155,3 +155,65 @@ func TestRecoverInterruptedJobs(t *testing.T) {
 		t.Fatalf("cancel-requested recovery = %s, want cancelled", cancelled.Status)
 	}
 }
+
+func TestCompletedOutputSizeRejectsMissingEmptyAndDirectory(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := completedOutputSize(filepath.Join(dir, "missing.mp4")); err == nil {
+		t.Fatal("missing output was accepted")
+	}
+	empty := filepath.Join(dir, "empty.mp4")
+	if err := os.WriteFile(empty, nil, 0o600); err != nil {
+		t.Fatalf("write empty output: %v", err)
+	}
+	if _, err := completedOutputSize(empty); err == nil {
+		t.Fatal("empty output was accepted")
+	}
+	if _, err := completedOutputSize(dir); err == nil {
+		t.Fatal("directory was accepted as an output")
+	}
+	valid := filepath.Join(dir, "valid.mp4")
+	if err := os.WriteFile(valid, []byte("output"), 0o600); err != nil {
+		t.Fatalf("write valid output: %v", err)
+	}
+	size, err := completedOutputSize(valid)
+	if err != nil || size != 6 {
+		t.Fatalf("valid output = %d/%v, want 6/nil", size, err)
+	}
+}
+
+func TestRecoverReturnsPerJobDatabaseErrors(t *testing.T) {
+	jobs, videos, database, dir := openRecoveryFixture(t)
+	source := filepath.Join(dir, "source.mp4")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatalf("write source: %v", err)
+	}
+	addRecoveryVideo(t, videos, "recovery-error-video", source)
+	job, err := jobs.CreateQueued("recovery-error-video", `{"operations":[{"type":"flip"}]}`)
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := jobs.ClaimNext(); err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if _, err := database.Exec(`
+		CREATE TRIGGER block_recovery_requeue
+		BEFORE UPDATE ON jobs
+		WHEN NEW.status = 'queued'
+		BEGIN
+			SELECT RAISE(ABORT, 'blocked for test');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+	manager := NewManager(jobs, videos, nil, 1, 0)
+	if err := manager.Recover(); err == nil {
+		t.Fatal("Recover returned success while a job could not be requeued")
+	}
+	current, err := jobs.Get(job.ID)
+	if err != nil {
+		t.Fatalf("reload job: %v", err)
+	}
+	if current.Status != models.StatusProcessing {
+		t.Fatalf("job status = %s, want processing after blocked recovery", current.Status)
+	}
+}

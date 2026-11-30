@@ -5,8 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"log"
 	"net/http"
+	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -23,6 +25,8 @@ import (
 	"github.com/SwayKh/Motion/internal/mediacrypt"
 	"github.com/SwayKh/Motion/internal/preview"
 	"github.com/SwayKh/Motion/internal/storage"
+
+	"github.com/google/uuid"
 )
 
 func main() {
@@ -32,7 +36,11 @@ func main() {
 	syscall.Umask(0o077)
 	logger.Init()
 
-	cfg := config.Load()
+	cfg, err := config.Load()
+	if err != nil {
+		log.Fatalf("configuration error: %v", err)
+	}
+	warnInsecureProductionConfig(cfg)
 
 	st, err := storage.New(cfg)
 	if err != nil {
@@ -56,7 +64,18 @@ func main() {
 			if len(os.Args) < 3 {
 				log.Fatal("usage: motion claim-legacy <email>")
 			}
-			database, err := db.Open(filepath.Join(cfg.DataDir, "app.db"))
+			if err := ensureDataDir(cfg); err != nil {
+				log.Fatalf("preparing data directory: %v", err)
+			}
+			dbPath := filepath.Join(cfg.DataDir, "app.db")
+			info, err := os.Stat(dbPath)
+			if err != nil {
+				log.Fatalf("database not found at %s: %v", dbPath, err)
+			}
+			if info.Size() == 0 {
+				log.Fatalf("database at %s is empty; refusing to create a new schema", dbPath)
+			}
+			database, err := db.Open(dbPath)
 			if err != nil {
 				log.Fatalf("opening database: %v", err)
 			}
@@ -95,14 +114,20 @@ func main() {
 	videoStore := db.NewVideoStore(database)
 	jobStore := db.NewJobStore(database)
 	warnIfEncryptedWithoutKey(database, st)
+	warnIfEncryptionKeyMismatch(database, st)
 	warnIfUnownedMedia(database)
 	manager := job.NewManager(jobStore, videoStore, st, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)
 
-	// Remove scratch files left behind by a previous crash before workers start.
-	sweepTempFiles(cfg, st)
+	// Remove Motion-created scratch entries left behind by a previous crash
+	// before workers start. Some of them can be decrypted media, so clear them
+	// unconditionally rather than waiting for the retention window.
+	clearTempFiles(st)
+	clearMigrationArtifacts(database, st)
+	clearOutputParts(st)
 
 	if err := manager.Recover(); err != nil {
-		logger.Error.Printf("failed to recover jobs: %v", err)
+		_ = database.Close()
+		log.Fatalf("recovering interrupted jobs: %v", err)
 	}
 
 	ctx, stop := signal.NotifyContext(
@@ -135,6 +160,10 @@ func main() {
 		IdleTimeout:  2 * time.Minute,
 	}
 
+	if _, err := os.Stat("./web/index.html"); err != nil {
+		logger.Error.Printf("WARNING: static frontend not found at ./web/index.html; API routes will still work: %v", err)
+	}
+
 	logger.Info.Printf("Starting server on %s (encryption=%v)...", port, st.EncryptionEnabled())
 
 	serverErr := make(chan error, 1)
@@ -145,9 +174,10 @@ func main() {
 		}
 	}()
 
+	var runErr error
 	select {
-	case err := <-serverErr:
-		logger.Error.Printf("server failed: %v", err)
+	case runErr = <-serverErr:
+		logger.Error.Printf("server failed: %v", runErr)
 		stop()
 	case <-ctx.Done():
 		logger.Info.Println("shutdown requested")
@@ -157,10 +187,40 @@ func main() {
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		logger.Error.Printf("server shutdown failed: %v", err)
+		if runErr == nil {
+			runErr = err
+		}
 	}
 
 	manager.Stop()
 	logger.Info.Println("server stopped")
+	if runErr != nil {
+		// A bind failure or an incomplete graceful shutdown must be visible to
+		// Docker/systemd as a failed process, not as a successful exit.
+		_ = database.Close()
+		os.Exit(1)
+	}
+}
+
+// warnInsecureProductionConfig highlights settings that are legal but usually
+// wrong for a public deployment. It does not fail startup because a local
+// production-mode instance behind plain HTTP can be intentional.
+func warnInsecureProductionConfig(cfg *config.Config) {
+	if !strings.EqualFold(cfg.Env, "production") {
+		return
+	}
+	if u, err := url.Parse(cfg.BaseURL); err == nil {
+		switch strings.ToLower(u.Hostname()) {
+		case "localhost", "127.0.0.1", "::1":
+			logger.Error.Printf("WARNING: BASE_URL is %q; verification and password-reset links will point at localhost", cfg.BaseURL)
+		}
+		if u.Scheme != "https" {
+			logger.Error.Printf("WARNING: BASE_URL uses %s while APP_ENV=production; public links should use https", u.Scheme)
+		}
+	}
+	if !cfg.SecureCookies {
+		logger.Error.Printf("WARNING: SECURE_COOKIES is disabled while APP_ENV=production")
+	}
 }
 
 // warnIfEncryptedWithoutKey makes a missing key visible at startup instead of
@@ -169,12 +229,7 @@ func warnIfEncryptedWithoutKey(database *sql.DB, st *storage.Manager) {
 	if st.EncryptionEnabled() {
 		return
 	}
-	var count int
-	err := database.QueryRow(`
-		SELECT
-			(SELECT COUNT(1) FROM videos WHERE encrypted = 1 OR output_encrypted = 1) +
-			(SELECT COUNT(1) FROM jobs WHERE encrypted = 1)
-	`).Scan(&count)
+	count, err := db.CountEncryptedMedia(database)
 	if err != nil {
 		logger.Error.Printf("checking encrypted media at startup: %v", err)
 		return
@@ -184,6 +239,25 @@ func warnIfEncryptedWithoutKey(database *sql.DB, st *storage.Manager) {
 			"MOTION_ENCRYPTION_KEY is not set but %d encrypted file record(s) exist; encrypted media cannot be read until the key is restored",
 			count,
 		)
+	}
+}
+
+// warnIfEncryptionKeyMismatch detects a valid base64 key that cannot unwrap
+// existing media keys. Readiness also checks this; the startup log makes the
+// cause obvious without requiring a failed request.
+func warnIfEncryptionKeyMismatch(database *sql.DB, st *storage.Manager) {
+	if !st.EncryptionEnabled() {
+		return
+	}
+	wrapped, ok, err := db.FirstEncryptedKey(database)
+	if err != nil {
+		logger.Error.Printf("checking encryption key against existing media: %v", err)
+		return
+	}
+	if ok {
+		if err := st.ValidateWrappedKey(wrapped); err != nil {
+			logger.Error.Printf("MOTION_ENCRYPTION_KEY cannot unwrap existing encrypted media: %v", err)
+		}
 	}
 }
 
@@ -204,14 +278,19 @@ func warnIfUnownedMedia(database *sql.DB) {
 	}
 }
 
+func ensureDataDir(cfg *config.Config) error {
+	if cfg.DataDir == "" {
+		return nil
+	}
+	if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
+		return err
+	}
+	return os.Chmod(cfg.DataDir, 0o700)
+}
+
 func ensureDirectories(cfg *config.Config, st *storage.Manager) error {
-	if cfg.DataDir != "" {
-		if err := os.MkdirAll(cfg.DataDir, 0o700); err != nil {
-			return err
-		}
-		if err := os.Chmod(cfg.DataDir, 0o700); err != nil {
-			return err
-		}
+	if err := ensureDataDir(cfg); err != nil {
+		return err
 	}
 	return st.EnsureDirs()
 }
@@ -249,25 +328,112 @@ func startTokenCleaner(ctx context.Context, database *sql.DB, cfg *config.Config
 	}
 }
 
-// sweepTempFiles deletes scratch files older than the retention window. It is
-// best effort and only ever touches the configured temp directory.
-func sweepTempFiles(cfg *config.Config, st *storage.Manager) {
+// clearTempFiles removes every Motion-created scratch entry at startup. Workers have not
+// started yet, so nothing in this directory is in use. Some scratch files are
+// decrypted media, so leaving recent ones around would weaken encryption at
+// rest after a crash.
+func clearTempFiles(st *storage.Manager) {
 	dir := st.TempDir()
 	if dir == "" {
 		return
 	}
-	cutoff := time.Now().Add(-cfg.Retention)
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Error.Printf("reading temp directory %s for startup cleanup: %v", dir, err)
+		}
+		return
+	}
+	removed := 0
+	for _, entry := range entries {
+		if !isManagedTempName(entry.Name()) {
+			continue
+		}
+		path := filepath.Join(dir, entry.Name())
+		if err := os.RemoveAll(path); err != nil {
+			logger.Error.Printf("removing stale scratch entry %s: %v", path, err)
+		} else {
+			removed++
+		}
+	}
+	if removed > 0 {
+		logger.Info.Printf("removed %d stale scratch entr(ies) from %s", removed, dir)
+	}
+}
+
+// clearOutputParts removes partial render files and stale readiness probes left
+// by a crash. No worker is running at this point, so every hidden .part file in
+// outputs is an orphan.
+func clearOutputParts(st *storage.Manager) {
+	entries, err := os.ReadDir(st.OutputDir())
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Error.Printf("reading output directory %s for partial cleanup: %v", st.OutputDir(), err)
+		}
 		return
 	}
 	for _, entry := range entries {
-		info, err := entry.Info()
-		if err != nil || info.IsDir() {
+		if entry.IsDir() {
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		name := entry.Name()
+		isPart := strings.HasPrefix(name, ".") && strings.Contains(name, ".part")
+		if !isPart && !strings.HasPrefix(name, "motion-ready-") {
+			continue
+		}
+		path := filepath.Join(st.OutputDir(), name)
+		if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+			logger.Error.Printf("removing orphaned partial output %s: %v", path, err)
+		}
+	}
+}
+
+// isManagedTempName limits startup cleanup to names Motion creates. This keeps
+// a misconfigured temp directory from deleting unrelated files or the database.
+func isManagedTempName(name string) bool {
+	return strings.HasPrefix(name, "motion-")
+}
+
+// clearMigrationArtifacts removes temporary plaintext/ciphertext files left by
+// an interrupted encrypt-media or decrypt-media run. It only touches paths that
+// are referenced by the database and contained by managed storage, so a custom
+// upload/output directory cannot lose unrelated .dec/.enc files. The wrapped-key
+// sidecars are deliberately retained: they are needed to recover a file that
+// was encrypted before its database row was updated.
+func clearMigrationArtifacts(database *sql.DB, st *storage.Manager) {
+	videos, err := db.NewVideoStore(database).ListAll()
+	if err != nil {
+		logger.Error.Printf("listing media for migration cleanup: %v", err)
+		return
+	}
+	jobs, err := db.NewJobStore(database).ListAll()
+	if err != nil {
+		logger.Error.Printf("listing jobs for migration cleanup: %v", err)
+		return
+	}
+	paths := make(map[string]struct{})
+	for _, video := range videos {
+		if video.OriginalPath != "" {
+			paths[video.OriginalPath] = struct{}{}
+		}
+		if video.OutputPath != "" {
+			paths[video.OutputPath] = struct{}{}
+		}
+	}
+	for _, job := range jobs {
+		if job.OutputPath != "" {
+			paths[job.OutputPath] = struct{}{}
+		}
+	}
+	for path := range paths {
+		for _, suffix := range []string{".dec", ".enc"} {
+			artifact := path + suffix
+			if !st.Contains(artifact) {
+				continue
+			}
+			if err := os.Remove(artifact); err != nil && !errors.Is(err, os.ErrNotExist) {
+				logger.Error.Printf("removing migration artifact %s: %v", artifact, err)
+			}
 		}
 	}
 }
@@ -278,11 +444,22 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 	if !st.EncryptionEnabled() {
 		return errors.New("MOTION_ENCRYPTION_KEY must be set to migrate media")
 	}
+	if err := ensureDataDir(cfg); err != nil {
+		return err
+	}
 	if err := st.EnsureDirs(); err != nil {
 		return err
 	}
 
-	database, err := db.Open(filepath.Join(cfg.DataDir, "app.db"))
+	dbPath := filepath.Join(cfg.DataDir, "app.db")
+	info, err := os.Stat(dbPath)
+	if err != nil {
+		return fmt.Errorf("database not found at %s: %w", dbPath, err)
+	}
+	if info.Size() == 0 {
+		return fmt.Errorf("database at %s is empty; refusing to create a new schema", dbPath)
+	}
+	database, err := db.Open(dbPath)
 	if err != nil {
 		return err
 	}
@@ -305,8 +482,25 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 	// never encrypted or decrypted twice.
 	keys := make(map[string]string)
 	decrypted := make(map[string]bool)
+	removeSidecar := func(path string) {
+		if path != "" {
+			_ = os.Remove(st.KeySidecarPath(path))
+		}
+	}
+	// keyWorks verifies that a wrapped key actually decrypts the file's first
+	// chunk, not merely that the master key can unwrap it.
+	keyWorks := func(path, key string) bool {
+		reader, err := st.OpenReader(path, key, true)
+		if err != nil {
+			return false
+		}
+		defer reader.Close()
+		var probe [1]byte
+		_, err = reader.Read(probe[:])
+		return err == nil || errors.Is(err, io.EOF)
+	}
 
-	processEncrypt := func(path string) (string, bool) {
+	processEncrypt := func(path, dbKey string) (string, bool) {
 		if path == "" {
 			return "", false
 		}
@@ -314,7 +508,9 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 			return key, true
 		}
 		if _, err := os.Stat(path); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) {
+				fail("file %s is missing", path)
+			} else {
 				fail("checking %s: %v", path, err)
 			}
 			return "", false
@@ -325,14 +521,28 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 			return "", false
 		}
 		if already {
-			// A previous run may have replaced the file before the database
-			// update. The sidecar holds the wrapped key for exactly this case.
+			// Prefer the key already recorded in the database. A previous run
+			// may instead have left the wrapped key in the sidecar before the
+			// database update; use it only when the recorded key is absent or
+			// does not match the master key.
+			if dbKey != "" && st.ValidateWrappedKey(dbKey) == nil && keyWorks(path, dbKey) {
+				keys[path] = dbKey
+				return dbKey, true
+			}
 			if data, err := os.ReadFile(st.KeySidecarPath(path)); err == nil && len(data) > 0 {
 				key := strings.TrimSpace(string(data))
+				if err := st.ValidateWrappedKey(key); err != nil {
+					fail("file %s has a wrapped key that does not match MOTION_ENCRYPTION_KEY: %v", path, err)
+					return "", false
+				}
+				if !keyWorks(path, key) {
+					fail("file %s has a wrapped key that cannot decrypt the file", path)
+					return "", false
+				}
 				keys[path] = key
 				return key, true
 			}
-			fail("file %s is already encrypted but its wrapped key is missing; refusing to double-encrypt", path)
+			fail("file %s is already encrypted but no usable wrapped key is available; refusing to double-encrypt", path)
 			return "", false
 		}
 		key, err := st.EncryptInPlace(path)
@@ -352,7 +562,9 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 			return true
 		}
 		if _, err := os.Stat(path); err != nil {
-			if !errors.Is(err, os.ErrNotExist) {
+			if errors.Is(err, os.ErrNotExist) {
+				fail("file %s is missing", path)
+			} else {
 				fail("checking %s: %v", path, err)
 			}
 			return false
@@ -390,52 +602,56 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 	}
 	for i := range allVideos {
 		video := &allVideos[i]
+		if video.Encrypted && video.OriginalPath == "" {
+			fail("video %s has an encrypted original but no path", video.ID)
+			continue
+		}
+		if video.OutputEncrypted && video.OutputPath == "" {
+			fail("video %s has an encrypted output but no path", video.ID)
+			continue
+		}
 		if encrypt {
-			if !video.Encrypted {
-				if key, ok := processEncrypt(video.OriginalPath); ok {
+			if key, ok := processEncrypt(video.OriginalPath, video.EncKey); ok {
+				if !video.Encrypted || video.EncKey != key {
 					if err := videos.SetOriginalEncryption(video.ID, true, key); err != nil {
 						fail("recording original encryption for %s: %v", video.ID, err)
 					} else {
 						processed++
-						_ = os.Remove(st.KeySidecarPath(video.OriginalPath))
+						removeSidecar(video.OriginalPath)
 					}
+				} else {
+					removeSidecar(video.OriginalPath)
 				}
-			} else {
-				_ = os.Remove(st.KeySidecarPath(video.OriginalPath))
 			}
-			if !video.OutputEncrypted {
-				if key, ok := processEncrypt(video.OutputPath); ok {
+			if key, ok := processEncrypt(video.OutputPath, video.OutputEncKey); ok {
+				if !video.OutputEncrypted || video.OutputEncKey != key {
 					if err := videos.SetOutputEncryption(video.ID, true, key); err != nil {
 						fail("recording output encryption for %s: %v", video.ID, err)
 					} else {
 						processed++
-						_ = os.Remove(st.KeySidecarPath(video.OutputPath))
+						removeSidecar(video.OutputPath)
 					}
+				} else {
+					removeSidecar(video.OutputPath)
 				}
-			} else {
-				_ = os.Remove(st.KeySidecarPath(video.OutputPath))
 			}
 			continue
 		}
 
-		if video.Encrypted {
-			if decrypt(video.OriginalPath, video.EncKey) {
-				if err := videos.SetOriginalEncryption(video.ID, false, ""); err != nil {
-					fail("recording original decryption for %s: %v", video.ID, err)
-				} else {
-					processed++
-					_ = os.Remove(st.KeySidecarPath(video.OriginalPath))
-				}
+		if decrypt(video.OriginalPath, video.EncKey) && video.Encrypted {
+			if err := videos.SetOriginalEncryption(video.ID, false, ""); err != nil {
+				fail("recording original decryption for %s: %v", video.ID, err)
+			} else {
+				processed++
+				removeSidecar(video.OriginalPath)
 			}
 		}
-		if video.OutputEncrypted {
-			if decrypt(video.OutputPath, video.OutputEncKey) {
-				if err := videos.SetOutputEncryption(video.ID, false, ""); err != nil {
-					fail("recording output decryption for %s: %v", video.ID, err)
-				} else {
-					processed++
-					_ = os.Remove(st.KeySidecarPath(video.OutputPath))
-				}
+		if decrypt(video.OutputPath, video.OutputEncKey) && video.OutputEncrypted {
+			if err := videos.SetOutputEncryption(video.ID, false, ""); err != nil {
+				fail("recording output decryption for %s: %v", video.ID, err)
+			} else {
+				processed++
+				removeSidecar(video.OutputPath)
 			}
 		}
 	}
@@ -446,32 +662,34 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 	}
 	for i := range allJobs {
 		jobRecord := &allJobs[i]
+		if jobRecord.Encrypted && jobRecord.OutputPath == "" {
+			fail("job %s has an encrypted output but no path", jobRecord.ID)
+			continue
+		}
 		if encrypt {
-			if !jobRecord.Encrypted {
-				if key, ok := processEncrypt(jobRecord.OutputPath); ok {
+			if key, ok := processEncrypt(jobRecord.OutputPath, jobRecord.EncKey); ok {
+				if !jobRecord.Encrypted || jobRecord.EncKey != key {
 					if err := jobs.SetOutputEncryption(jobRecord.ID, true, key); err != nil {
 						fail("recording job encryption for %s: %v", jobRecord.ID, err)
 					} else {
 						processed++
-						_ = os.Remove(st.KeySidecarPath(jobRecord.OutputPath))
+						removeSidecar(jobRecord.OutputPath)
 					}
+				} else {
+					removeSidecar(jobRecord.OutputPath)
 				}
-			} else {
-				_ = os.Remove(st.KeySidecarPath(jobRecord.OutputPath))
 			}
 			continue
 		}
-		if jobRecord.Encrypted {
-			// A completed job and its video normally share the same output
-			// path. The video loop decrypts it once; this loop only clears the
-			// job's flag instead of decrypting the same file again.
-			if decrypt(jobRecord.OutputPath, jobRecord.EncKey) {
-				if err := jobs.SetOutputEncryption(jobRecord.ID, false, ""); err != nil {
-					fail("recording job decryption for %s: %v", jobRecord.ID, err)
-				} else {
-					processed++
-					_ = os.Remove(st.KeySidecarPath(jobRecord.OutputPath))
-				}
+		// A completed job and its video normally share the same output path.
+		// The video loop decrypts it once; the decrypted map makes this call a
+		// no-op, and this loop still repairs a stale job flag if needed.
+		if decrypt(jobRecord.OutputPath, jobRecord.EncKey) && jobRecord.Encrypted {
+			if err := jobs.SetOutputEncryption(jobRecord.ID, false, ""); err != nil {
+				fail("recording job decryption for %s: %v", jobRecord.ID, err)
+			} else {
+				processed++
+				removeSidecar(jobRecord.OutputPath)
 			}
 		}
 	}
@@ -487,6 +705,28 @@ func runMediaMigration(cfg *config.Config, st *storage.Manager, encrypt bool) er
 	return nil
 }
 
+// previewCacheBelongsToMotion recognizes the cache filenames written by the
+// preview package (strip_<video-uuid>_... and wave_<video-uuid>_...). This keeps
+// encryption cleanup from deleting unrelated strip_/wave_ files in a shared
+// custom preview directory.
+func previewCacheBelongsToMotion(name string) bool {
+	rest := ""
+	switch {
+	case strings.HasPrefix(name, "strip_"):
+		rest = strings.TrimPrefix(name, "strip_")
+	case strings.HasPrefix(name, "wave_"):
+		rest = strings.TrimPrefix(name, "wave_")
+	default:
+		return false
+	}
+	parts := strings.Split(rest, "_")
+	if len(parts) < 2 {
+		return false
+	}
+	_, err := uuid.Parse(parts[0])
+	return err == nil
+}
+
 // purgePreviewCache removes derived plaintext previews when encryption at rest
 // is enabled. Previews are regenerated on demand and never written to disk in
 // that mode, so leftovers from before encryption was enabled must not remain.
@@ -496,6 +736,9 @@ func purgePreviewCache(dir string) {
 	}
 	entries, err := os.ReadDir(dir)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			logger.Error.Printf("reading preview cache %s for encryption cleanup: %v", dir, err)
+		}
 		return
 	}
 	removed := 0
@@ -504,11 +747,13 @@ func purgePreviewCache(dir string) {
 			continue
 		}
 		name := entry.Name()
-		if !strings.HasPrefix(name, "strip_") && !strings.HasPrefix(name, "wave_") {
+		if !previewCacheBelongsToMotion(name) {
 			continue
 		}
 		if err := os.Remove(filepath.Join(dir, name)); err == nil {
 			removed++
+		} else if !errors.Is(err, os.ErrNotExist) {
+			logger.Error.Printf("removing preview cache file %s: %v", filepath.Join(dir, name), err)
 		}
 	}
 	if removed > 0 {

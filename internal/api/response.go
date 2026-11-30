@@ -37,6 +37,9 @@ func toVideoResponse(video *models.Video) videoResponse {
 	if name == "" {
 		name = filepath.Base(video.OriginalPath)
 	}
+	if name == "" || name == "." {
+		name = video.ID
+	}
 
 	progress := video.Progress
 	if progress < 0 {
@@ -81,6 +84,9 @@ func toVideoResponse(video *models.Video) videoResponse {
 
 func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Content-Type", "application/json")
+	// Authenticated API responses contain library, job and project data.
+	// Do not let browsers or intermediary caches retain them.
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 
 	if err := json.NewEncoder(w).Encode(payload); err != nil {

@@ -53,6 +53,9 @@ func TestContains(t *testing.T) {
 	if m.Contains("/etc/passwd") {
 		t.Fatal("absolute system path should not be contained")
 	}
+	if m.Contains(m.UploadDir()) || m.Contains(m.OutputDir()) {
+		t.Fatal("the managed directory itself should not be treated as a file")
+	}
 	if m.Contains("") {
 		t.Fatal("empty path should not be contained")
 	}
@@ -279,5 +282,49 @@ func TestRemoveRefusesPathsOutsideStorage(t *testing.T) {
 	}
 	if _, err := os.Stat(inside); !os.IsNotExist(err) {
 		t.Fatalf("inside file still exists: %v", err)
+	}
+}
+
+func TestValidateWrappedKey(t *testing.T) {
+	key, err := mediacrypt.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	km, err := mediacrypt.NewKeyManager(key)
+	if err != nil {
+		t.Fatalf("key manager: %v", err)
+	}
+	wrapped, err := km.Wrap(make([]byte, 32))
+	if err != nil {
+		t.Fatalf("wrap key: %v", err)
+	}
+	m, err := New(&config.Config{
+		UploadDir:     filepath.Join(t.TempDir(), "uploads"),
+		OutputDir:     filepath.Join(t.TempDir(), "outputs"),
+		TempDir:       filepath.Join(t.TempDir(), "tmp"),
+		EncryptionKey: key,
+	})
+	if err != nil {
+		t.Fatalf("new storage: %v", err)
+	}
+	if err := m.ValidateWrappedKey(wrapped); err != nil {
+		t.Fatalf("matching key rejected: %v", err)
+	}
+
+	wrongKey, err := mediacrypt.GenerateMasterKey()
+	if err != nil {
+		t.Fatalf("generate wrong key: %v", err)
+	}
+	wrong, err := New(&config.Config{
+		UploadDir:     filepath.Join(t.TempDir(), "uploads"),
+		OutputDir:     filepath.Join(t.TempDir(), "outputs"),
+		TempDir:       filepath.Join(t.TempDir(), "tmp"),
+		EncryptionKey: wrongKey,
+	})
+	if err != nil {
+		t.Fatalf("new wrong storage: %v", err)
+	}
+	if err := wrong.ValidateWrappedKey(wrapped); err == nil {
+		t.Fatal("wrong master key was accepted")
 	}
 }

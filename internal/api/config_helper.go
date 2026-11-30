@@ -13,7 +13,7 @@ func ConfigHandler(d *Deps) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfg := d.Cfg
 		if cfg == nil {
-			cfg = config.Load()
+			cfg = config.MustLoad()
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"requireEmailVerification": cfg.RequireEmailVerification,

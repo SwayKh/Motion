@@ -21,12 +21,19 @@ type Limiter struct {
 }
 
 func New(limit int, window time.Duration) *Limiter {
+	if window <= 0 {
+		window = time.Minute
+	}
 	l := &Limiter{
 		limit:   limit,
 		window:  window,
 		entries: make(map[string]*entry),
 	}
-	go l.cleanup()
+	// A zero limit explicitly disables the limiter. Do not start an idle
+	// cleanup goroutine for a limiter that will never record entries.
+	if limit > 0 {
+		go l.cleanup()
+	}
 	return l
 }
 
@@ -45,6 +52,9 @@ func (l *Limiter) cleanup() {
 }
 
 func (l *Limiter) Allow(key string) bool {
+	if l.limit <= 0 {
+		return true
+	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
 	now := time.Now()
@@ -92,7 +102,7 @@ func ClientIP(r *http.Request, trusted []string) string {
 
 	for i := len(chain) - 1; i >= 0; i-- {
 		candidate := hostOnly(chain[i])
-		if candidate == "" {
+		if candidate == "" || net.ParseIP(candidate) == nil {
 			continue
 		}
 		if !isTrusted(candidate, trusted) {

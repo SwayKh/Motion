@@ -172,7 +172,7 @@ func UpdateEditProjectHandler(d *Deps) http.HandlerFunc {
 
 		if len(req.Request.Operations) > 0 {
 			video, err := d.Videos.Get(project.VideoID)
-			if err != nil {
+			if err != nil || !videoAccessible(video, user) {
 				writeError(w, http.StatusConflict, "the source video is no longer available")
 				return
 			}

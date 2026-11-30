@@ -39,7 +39,7 @@ func newCORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 			continue
 		}
 		if u, err := url.Parse(t); err == nil && u.Scheme != "" && u.Host != "" {
-			trusted[u.Scheme+"://"+u.Host] = true
+			trusted[u.Scheme+"://"+normalizeHost(u.Host)] = true
 		} else {
 			trusted[t] = true
 		}
@@ -59,7 +59,7 @@ func newCORSMiddleware(cfg *config.Config) func(http.Handler) http.Handler {
 			// Normalize origin
 			norm := origin
 			if u, err := url.Parse(origin); err == nil && u.Scheme != "" && u.Host != "" {
-				norm = u.Scheme + "://" + u.Host
+				norm = u.Scheme + "://" + normalizeHost(u.Host)
 			}
 			if trusted[norm] || trusted[origin] {
 				w.Header().Set("Access-Control-Allow-Origin", origin)

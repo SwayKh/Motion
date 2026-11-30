@@ -101,6 +101,49 @@ func (s *UserStore) UpdatePassword(userID, passwordHash string) error {
 	return nil
 }
 
+// UpdatePasswordAndInvalidate changes the password, deletes outstanding reset
+// tokens and revokes every other session in one transaction. A partial failure
+// must not leave an old reset link or session usable after a password change.
+func (s *UserStore) UpdatePasswordAndInvalidate(userID, passwordHash, exceptSessionID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`
+		UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?
+	`, passwordHash, userID)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return ErrUserNotFound
+	}
+	if _, err := tx.Exec(`DELETE FROM password_reset_tokens WHERE user_id = ?`, userID); err != nil {
+		return err
+	}
+	if exceptSessionID == "" {
+		_, err = tx.Exec(`
+			UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP
+			WHERE user_id = ? AND revoked_at IS NULL
+		`, userID)
+	} else {
+		_, err = tx.Exec(`
+			UPDATE sessions SET revoked_at = CURRENT_TIMESTAMP
+			WHERE user_id = ? AND revoked_at IS NULL AND id != ?
+		`, userID, exceptSessionID)
+	}
+	if err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func boolToInt(b bool) int {
 	if b {
 		return 1

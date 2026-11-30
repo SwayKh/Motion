@@ -89,11 +89,13 @@ func (m *Manager) RemoveForVideo(videoID string) {
 	if m.dir == "" || videoID == "" {
 		return
 	}
-	matches, err := filepath.Glob(filepath.Join(m.dir, "*_"+videoID+"_*"))
-	if err != nil {
-		return
-	}
-	for _, path := range matches {
-		_ = os.Remove(path)
+	for _, pattern := range []string{"strip_" + videoID + "_*", "wave_" + videoID + "_*"} {
+		matches, err := filepath.Glob(filepath.Join(m.dir, pattern))
+		if err != nil {
+			continue
+		}
+		for _, path := range matches {
+			_ = os.Remove(path)
+		}
 	}
 }

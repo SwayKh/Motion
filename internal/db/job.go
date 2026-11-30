@@ -82,11 +82,9 @@ func scanJob(row rowScanner) (*models.Job, error) {
 	if err != nil {
 		return nil, err
 	}
-	// Store user_id in a way accessible? models.Job doesn't have UserID field; we'll handle via video ownership
+	// user_id is not part of models.Job; ownership is resolved through the
+	// video row or the job-access query.
 	_ = userID
-	if err != nil {
-		return nil, err
-	}
 
 	job.Encrypted = encrypted.Int64 == 1
 	job.EncKey = encKey.String
@@ -129,13 +127,14 @@ func (s *JobStore) createQueued(videoID, operations string, perUserLimit, global
 	var (
 		sourcePath string
 		videoName  sql.NullString
+		userID     sql.NullString
 	)
 
 	err = tx.QueryRow(`
-		SELECT original_path, original_name
+		SELECT original_path, original_name, user_id
 		FROM videos
 		WHERE id = ?
-	`, videoID).Scan(&sourcePath, &videoName)
+	`, videoID).Scan(&sourcePath, &videoName, &userID)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrVideoNotFound
 	}
@@ -157,9 +156,6 @@ func (s *JobStore) createQueued(videoID, operations string, perUserLimit, global
 	if active > 0 {
 		return nil, ErrActiveJob
 	}
-
-	var userID sql.NullString
-	_ = tx.QueryRow(`SELECT user_id FROM videos WHERE id = ?`, videoID).Scan(&userID)
 
 	if perUserLimit > 0 && userID.Valid {
 		var userActive int
@@ -241,7 +237,9 @@ func (s *JobStore) createQueued(videoID, operations string, perUserLimit, global
 			operations = ?,
 			progress = 0,
 			error = NULL,
-			output_path = NULL
+			output_path = NULL,
+			output_encrypted = 0,
+			output_enc_key = NULL
 		WHERE id = ?
 	`,
 		models.StatusQueued,
@@ -442,7 +440,9 @@ func (s *JobStore) ClaimNext() (*models.Job, error) {
 			operations = ?,
 			progress = 0,
 			error = NULL,
-			output_path = NULL
+			output_path = NULL,
+			output_encrypted = 0,
+			output_enc_key = NULL
 		WHERE id = ?
 	`,
 		models.StatusProcessing,

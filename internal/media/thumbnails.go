@@ -96,6 +96,7 @@ func GenerateThumbnailStrip(ctx context.Context, srcPath, outPath string, durati
 
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
+		"-protocol_whitelist", "file",
 		"-i", srcPath,
 		"-an",
 		"-vf", filter,

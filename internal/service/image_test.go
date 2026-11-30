@@ -56,7 +56,7 @@ func TestUploadImageAsset(t *testing.T) {
 	}
 	defer database.Close()
 
-	cfg := config.Load()
+	cfg := config.MustLoad()
 	svc := NewVideoService(db.NewVideoStore(database), st, nil, cfg)
 
 	path := filepath.Join(t.TempDir(), "still.png")
@@ -87,7 +87,7 @@ func TestUploadVideoRecordsFrameRate(t *testing.T) {
 	}
 	defer database.Close()
 
-	cfg := config.Load()
+	cfg := config.MustLoad()
 	svc := NewVideoService(db.NewVideoStore(database), st, nil, cfg)
 
 	path := filepath.Join(t.TempDir(), "clip.mp4")
@@ -164,7 +164,7 @@ func TestUploadRejectsMismatchedMediaKind(t *testing.T) {
 	}
 	defer database.Close()
 
-	svc := NewVideoService(db.NewVideoStore(database), st, nil, config.Load())
+	svc := NewVideoService(db.NewVideoStore(database), st, nil, config.MustLoad())
 
 	videoPath := filepath.Join(t.TempDir(), "clip.mp4")
 	generateEditSource(t, videoPath, false)

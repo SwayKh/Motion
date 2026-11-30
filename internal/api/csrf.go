@@ -60,7 +60,7 @@ func requestOriginAllowed(r *http.Request, cfg *config.Config) bool {
 		return true
 	}
 	u, err := url.Parse(origin)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
 		return false
 	}
 	if sameHost(u.Host, r.Host) {
@@ -68,7 +68,8 @@ func requestOriginAllowed(r *http.Request, cfg *config.Config) bool {
 	}
 	if cfg != nil {
 		for _, trusted := range cfg.TrustedOrigins {
-			if t, err := url.Parse(trusted); err == nil && sameHost(t.Host, u.Host) {
+			t, err := url.Parse(trusted)
+			if err == nil && strings.EqualFold(t.Scheme, u.Scheme) && sameHost(t.Host, u.Host) {
 				return true
 			}
 		}

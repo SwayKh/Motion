@@ -72,6 +72,7 @@ func GenerateWaveform(ctx context.Context, srcPath string, buckets int) ([]float
 
 	args := []string{
 		"-hide_banner", "-loglevel", "error",
+		"-protocol_whitelist", "file",
 		"-i", srcPath,
 		"-vn",
 		"-ac", "1",

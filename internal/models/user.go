@@ -7,8 +7,8 @@ import (
 type User struct {
 	ID              string
 	Email           string
-	NormalizedEmail string
-	PasswordHash    string
+	NormalizedEmail string `json:"-"`
+	PasswordHash    string `json:"-"`
 	Role            string
 	Status          string
 	EmailVerified   bool
@@ -26,7 +26,7 @@ const (
 
 type Session struct {
 	ID             string
-	TokenHash      string
+	TokenHash      string `json:"-"`
 	UserID         string
 	ExpiresAt      time.Time
 	LastActivityAt *time.Time
@@ -36,7 +36,7 @@ type Session struct {
 
 type PasswordResetToken struct {
 	ID        string
-	TokenHash string
+	TokenHash string `json:"-"`
 	UserID    string
 	ExpiresAt time.Time
 	UsedAt    *time.Time
@@ -47,7 +47,7 @@ type PasswordResetToken struct {
 // confirm ownership of their address.
 type EmailVerificationToken struct {
 	ID        string
-	TokenHash string
+	TokenHash string `json:"-"`
 	UserID    string
 	ExpiresAt time.Time
 	UsedAt    *time.Time

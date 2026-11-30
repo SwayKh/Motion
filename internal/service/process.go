@@ -63,7 +63,7 @@ func NewVideoService(store *db.VideoStore, st *storage.Manager, quotaMgr *quota.
 		st = storage.Default()
 	}
 	if cfg == nil {
-		cfg = config.Load()
+		cfg = config.MustLoad()
 	}
 	return &VideoService{
 		store: store,

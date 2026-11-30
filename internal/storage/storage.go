@@ -66,6 +66,16 @@ func Default() *Manager {
 // EncryptionEnabled reports whether files are encrypted at rest.
 func (m *Manager) EncryptionEnabled() bool { return m != nil && m.km != nil }
 
+// ValidateWrappedKey checks that the configured master key can unwrap an
+// existing per-file key. It does not read the media file.
+func (m *Manager) ValidateWrappedKey(wrapped string) error {
+	if m == nil || m.km == nil {
+		return errors.New("encryption is not configured")
+	}
+	_, err := m.km.Unwrap(wrapped)
+	return err
+}
+
 // UploadDir returns the directory holding original uploads.
 func (m *Manager) UploadDir() string { return m.uploadDir }
 
@@ -127,7 +137,7 @@ func (m *Manager) Contains(path string) bool {
 		if err != nil {
 			continue
 		}
-		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
+		if rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) && !filepath.IsAbs(rel) {
 			return true
 		}
 	}
@@ -153,6 +163,13 @@ func (m *Manager) NewTempFile(pattern string) (*os.File, error) {
 // encrypting it when encryption is enabled. It returns the final path, whether
 // the file is encrypted and the wrapped data-encryption key.
 func (m *Manager) StoreUpload(srcPath, name string) (path string, encrypted bool, wrappedKey string, err error) {
+	name = filepath.Base(name)
+	if name == "" || name == "." {
+		return "", false, "", fmt.Errorf("invalid upload filename")
+	}
+	if err := os.MkdirAll(m.uploadDir, 0o700); err != nil {
+		return "", false, "", fmt.Errorf("creating upload directory: %w", err)
+	}
 	dst := m.UploadPath(name)
 	if !m.EncryptionEnabled() {
 		if err := moveFile(srcPath, dst); err != nil {
@@ -181,6 +198,13 @@ func (m *Manager) StoreUpload(srcPath, name string) (path string, encrypted bool
 // directory. It returns the final path, whether the file is encrypted and the
 // wrapped data-encryption key.
 func (m *Manager) EncryptOutput(srcPath, name string) (path string, encrypted bool, wrappedKey string, err error) {
+	name = filepath.Base(name)
+	if name == "" || name == "." {
+		return "", false, "", fmt.Errorf("invalid output filename")
+	}
+	if err := os.MkdirAll(m.outputDir, 0o700); err != nil {
+		return "", false, "", fmt.Errorf("creating output directory: %w", err)
+	}
 	dst := m.OutputPath(name)
 	if !m.EncryptionEnabled() {
 		if err := moveFile(srcPath, dst); err != nil {
@@ -220,7 +244,7 @@ func (m *Manager) DecryptToTemp(srcPath, wrappedKey string, encrypted bool) (str
 		return "", nil, err
 	}
 
-	f, err := m.NewTempFile("dec-*" + filepath.Ext(srcPath))
+	f, err := m.NewTempFile("motion-dec-*" + filepath.Ext(srcPath))
 	if err != nil {
 		return "", nil, err
 	}

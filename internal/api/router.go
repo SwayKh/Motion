@@ -16,12 +16,12 @@ import (
 // NewRouter registers the API and optionally serves the static frontend from
 // staticDir. Tests can pass an empty staticDir to exercise only the API.
 func NewRouter(database *sql.DB, manager *job.Manager, staticDir string) http.Handler {
-	return NewRouterWithConfig(database, manager, staticDir, config.Load(), nil)
+	return NewRouterWithConfig(database, manager, staticDir, config.MustLoad(), nil)
 }
 
 func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir string, cfg *config.Config, st *storage.Manager) http.Handler {
 	if cfg == nil {
-		cfg = config.Load()
+		cfg = config.MustLoad()
 	}
 	deps := NewDeps(database, st, cfg)
 
@@ -38,11 +38,12 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 	switch {
 	case cfg.SMTPHost != "":
 		sender = &email.SMTP{
-			Host: cfg.SMTPHost,
-			Port: cfg.SMTPPort,
-			User: cfg.SMTPUser,
-			Pass: cfg.SMTPPass,
-			From: cfg.SMTPFrom,
+			Host:       cfg.SMTPHost,
+			Port:       cfg.SMTPPort,
+			User:       cfg.SMTPUser,
+			Pass:       cfg.SMTPPass,
+			From:       cfg.SMTPFrom,
+			RequireTLS: cfg.SMTPRequireTLS,
 		}
 	case cfg.DevEmailOutbox:
 		sender = email.NewDevOutbox(filepath.Join(cfg.DataDir, "outbox.log"))
@@ -54,6 +55,8 @@ func NewRouterWithConfig(database *sql.DB, manager *job.Manager, staticDir strin
 
 	// Public/auth endpoints
 	mux.HandleFunc("GET /health", HealthHandler)
+	mux.HandleFunc("GET /ready", ReadyHandler(deps))
+	mux.HandleFunc("GET /api/ready", ReadyHandler(deps))
 	mux.HandleFunc("GET /api/config", ConfigHandler(deps))
 	mux.HandleFunc("POST /api/auth/register", RegisterHandler(database, cfg, regLimiter, sender))
 	mux.HandleFunc("POST /api/auth/login", LoginHandler(database, cfg, loginLimiter))

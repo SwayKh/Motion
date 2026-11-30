@@ -13,7 +13,7 @@ const sessionCookieName = "motion_session"
 
 func AuthMiddleware(database *sql.DB, cfg *config.Config) func(http.Handler) http.Handler {
 	if cfg == nil {
-		cfg = config.Load()
+		cfg = config.MustLoad()
 	}
 	userStore := db.NewUserStore(database)
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
@@ -55,7 +55,7 @@ func AuthMiddleware(database *sql.DB, cfg *config.Config) func(http.Handler) htt
 
 func OptionalAuthMiddleware(database *sql.DB, cfg *config.Config) func(http.Handler) http.Handler {
 	if cfg == nil {
-		cfg = config.Load()
+		cfg = config.MustLoad()
 	}
 	userStore := db.NewUserStore(database)
 	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)

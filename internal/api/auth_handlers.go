@@ -3,6 +3,7 @@ package api
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -174,6 +175,11 @@ func LoginHandler(database *sql.DB, cfg *config.Config, loginLimiter *rate.Limit
 		user, err := userStore.GetByNormalizedEmail(norm)
 		if err != nil {
 			_ = auth.CheckPassword(req.Password, dummyHash)
+			if !errors.Is(err, db.ErrUserNotFound) {
+				logger.Error.Printf("loading account for login: %v", err)
+				writeError(w, http.StatusInternalServerError, "failed to sign in")
+				return
+			}
 			writeError(w, http.StatusUnauthorized, "invalid email or password")
 			return
 		}
@@ -186,8 +192,13 @@ func LoginHandler(database *sql.DB, cfg *config.Config, loginLimiter *rate.Limit
 			return
 		}
 
-		// Rotate session - revoke existing sessions
-		_ = sessionStore.RevokeAllForUser(user.ID)
+		// Rotate sessions. If existing sessions cannot be revoked, do not
+		// create a second valid session on top of them.
+		if err := sessionStore.RevokeAllForUser(user.ID); err != nil {
+			logger.Error.Printf("revoking sessions for user=%s: %v", user.ID, err)
+			writeError(w, http.StatusInternalServerError, "failed to start session")
+			return
+		}
 
 		token, err := auth.GenerateToken()
 		if err != nil {
@@ -225,7 +236,9 @@ func LogoutHandler(database *sql.DB, cfg *config.Config) http.HandlerFunc {
 			tokenHash := auth.HashToken(cookie.Value)
 			// Try to find session by hash
 			if sess, err := sessionStore.GetValidByTokenHash(tokenHash); err == nil {
-				_ = sessionStore.Revoke(sess.ID)
+				if err := sessionStore.Revoke(sess.ID); err != nil {
+					logger.Error.Printf("revoking session for user=%s: %v", sess.UserID, err)
+				}
 			}
 		}
 		clearSessionCookie(w, cfg.SecureCookies)
@@ -253,8 +266,6 @@ func MeHandler(database *sql.DB) http.HandlerFunc {
 
 func ChangePasswordHandler(database *sql.DB, cfg *config.Config) http.HandlerFunc {
 	userStore := db.NewUserStore(database)
-	sessionStore := db.NewSessionStoreWithConfig(database, cfg.SessionIdleTTL, cfg.SessionTTL)
-	resetStore := db.NewResetTokenStore(database)
 
 	return func(w http.ResponseWriter, r *http.Request) {
 		user := getUser(r)
@@ -286,19 +297,14 @@ func ChangePasswordHandler(database *sql.DB, cfg *config.Config) http.HandlerFun
 			writeError(w, http.StatusBadRequest, "password does not meet policy requirements (minimum 8 characters, at least one letter and one digit)")
 			return
 		}
-		if err := userStore.UpdatePassword(user.ID, hash); err != nil {
+		exceptSessionID := ""
+		if sess := getSession(r); sess != nil {
+			exceptSessionID = sess.ID
+		}
+		if err := userStore.UpdatePasswordAndInvalidate(user.ID, hash, exceptSessionID); err != nil {
+			logger.Error.Printf("updating password for user=%s: %v", user.ID, err)
 			writeError(w, http.StatusInternalServerError, "failed to update password")
 			return
-		}
-		if err := resetStore.DeleteAllForUser(user.ID); err != nil {
-			logger.Error.Printf("invalidating reset tokens for user=%s: %v", user.ID, err)
-		}
-		// Revoke all sessions except maybe current? Requirement says "revoke existing sessions after a password change" - revoke all
-		sess := getSession(r)
-		if sess != nil {
-			_ = sessionStore.RevokeAllExcept(user.ID, sess.ID)
-		} else {
-			_ = sessionStore.RevokeAllForUser(user.ID)
 		}
 
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -327,6 +333,9 @@ func RequestPasswordResetHandler(database *sql.DB, cfg *config.Config, resetLimi
 		}
 		norm := auth.NormalizeEmail(req.Email)
 		user, err := userStore.GetByNormalizedEmail(norm)
+		if err != nil && !errors.Is(err, db.ErrUserNotFound) {
+			logger.Error.Printf("loading account for password reset: %v", err)
+		}
 		if err == nil {
 			token, err := auth.GenerateToken()
 			if err == nil {
@@ -340,9 +349,22 @@ func RequestPasswordResetHandler(database *sql.DB, cfg *config.Config, resetLimi
 				if err := resetStore.ReplaceForUser(reset); err != nil {
 					logger.Error.Printf("storing password reset token for user=%s: %v", user.ID, err)
 				} else if sender != nil {
-					if err := sender.Send(user.Email, "Password reset", "Use this token to reset your password: "+token+"\nOr visit: "+cfg.BaseURL+"/reset.html#token="+token); err != nil {
-						logger.Error.Printf("sending password reset email for user=%s: %v", user.ID, err)
-					}
+					// Deliver out of band. A synchronous SMTP call would make an
+					// existing account take noticeably longer than an unknown
+					// one, defeating the generic response as an enumeration
+					// defence.
+					emailAddress := user.Email
+					resetToken := token
+					go func() {
+						defer func() {
+							if recovered := recover(); recovered != nil {
+								logger.Error.Printf("password reset email worker panicked for user=%s: %v", user.ID, recovered)
+							}
+						}()
+						if err := sender.Send(emailAddress, "Password reset", "Use this token to reset your password: "+resetToken+"\nOr visit: "+cfg.BaseURL+"/reset.html#token="+resetToken); err != nil {
+							logger.Error.Printf("sending password reset email for user=%s: %v", user.ID, err)
+						}
+					}()
 				}
 				// In dev/test without email, do NOT expose token in API response
 			}

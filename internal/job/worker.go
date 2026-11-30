@@ -143,9 +143,12 @@ func (m *Manager) runJob(job *models.Job) {
 		return
 	}
 
-	var outputSize int64
-	if info, statErr := os.Stat(result.OutputPath); statErr == nil {
-		outputSize = info.Size()
+	outputSize, statErr := completedOutputSize(result.OutputPath)
+	if statErr != nil {
+		logger.Error.Printf("job=%s final output check failed err=%v", job.ID, statErr)
+		removeJobArtifacts(job, m.st)
+		m.failOrCancel(job.ID, "failed to save processing result")
+		return
 	}
 	updated, ok, err := m.jobs.CompleteWithOutput(job.ID, result.OutputPath, outputSize, result.Encrypted, result.EncKey)
 	if err != nil {
@@ -203,25 +206,46 @@ func (m *Manager) buildResolver(primary *models.Video) service.SourceResolver {
 	}
 }
 
-func (m *Manager) failOrCancel(jobID, message string) {
+// completedOutputSize verifies that the final stored output exists, is a
+// regular file, and is non-empty before the job is marked complete.
+func completedOutputSize(path string) (int64, error) {
+	if path == "" {
+		return 0, fmt.Errorf("output path is empty")
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		return 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return 0, fmt.Errorf("output is not a regular file")
+	}
+	if info.Size() == 0 {
+		return 0, fmt.Errorf("output is empty")
+	}
+	return info.Size(), nil
+}
+
+func (m *Manager) failOrCancel(jobID, message string) error {
 	_, ok, err := m.jobs.Fail(jobID, message)
 	if err != nil {
 		logger.Error.Printf("job=%s failure update failed err=%v", jobID, err)
-		return
+		return err
 	}
 	if ok {
-		return
+		return nil
 	}
 
 	current, err := m.jobs.Get(jobID)
 	if err != nil {
-		return
+		return err
 	}
 	if current.Status == models.StatusCancelRequested {
 		if _, _, err := m.jobs.MarkCancelled(jobID); err != nil {
 			logger.Error.Printf("job=%s cancellation update failed err=%v", jobID, err)
+			return err
 		}
 	}
+	return nil
 }
 
 func (m *Manager) requeueOrCancel(jobID string) {
@@ -259,6 +283,7 @@ func (m *Manager) Recover() error {
 		return fmt.Errorf("loading interrupted jobs: %w", err)
 	}
 
+	var recoveryErrors []error
 	for i := range interrupted {
 		job := &interrupted[i]
 		removeJobArtifacts(job, m.st)
@@ -266,6 +291,7 @@ func (m *Manager) Recover() error {
 		if job.Status == models.StatusCancelRequested {
 			if _, _, err := m.jobs.MarkCancelled(job.ID); err != nil {
 				logger.Error.Printf("job=%s recovery cancellation failed err=%v", job.ID, err)
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("cancelling job %s: %w", job.ID, err))
 			} else {
 				logger.Info.Printf("job=%s cancelled during recovery", job.ID)
 			}
@@ -273,14 +299,18 @@ func (m *Manager) Recover() error {
 		}
 
 		if _, err := os.Stat(job.SourcePath); err != nil {
-			m.failOrCancel(job.ID, "source file is no longer available")
+			if err := m.failOrCancel(job.ID, "source file is no longer available"); err != nil {
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("failing job %s: %w", job.ID, err))
+			}
 			logger.Info.Printf("job=%s failed recovery: source missing", job.ID)
 			continue
 		}
 
 		var req models.ProcessRequest
 		if err := json.Unmarshal([]byte(job.Operations), &req); err != nil || len(req.Operations) == 0 {
-			m.failOrCancel(job.ID, "invalid saved operations")
+			if err := m.failOrCancel(job.ID, "invalid saved operations"); err != nil {
+				recoveryErrors = append(recoveryErrors, fmt.Errorf("failing job %s: %w", job.ID, err))
+			}
 			logger.Info.Printf("job=%s failed recovery: invalid operations", job.ID)
 			continue
 		}
@@ -288,6 +318,7 @@ func (m *Manager) Recover() error {
 		_, ok, err := m.jobs.Requeue(job.ID)
 		if err != nil {
 			logger.Error.Printf("job=%s recovery requeue failed err=%v", job.ID, err)
+			recoveryErrors = append(recoveryErrors, fmt.Errorf("requeueing job %s: %w", job.ID, err))
 			continue
 		}
 		if ok {
@@ -296,5 +327,5 @@ func (m *Manager) Recover() error {
 	}
 
 	m.Notify()
-	return nil
+	return errors.Join(recoveryErrors...)
 }

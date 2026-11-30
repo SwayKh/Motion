@@ -35,7 +35,10 @@ func Open(path string) (*sql.DB, error) {
 	// Keep it private even when the process inherited a permissive umask.
 	if path != ":memory:" && !strings.HasPrefix(path, "file:") {
 		for _, suffix := range []string{"", "-wal", "-shm"} {
-			_ = os.Chmod(path+suffix, 0o600)
+			if err := os.Chmod(path+suffix, 0o600); err != nil && !os.IsNotExist(err) {
+				db.Close()
+				return nil, fmt.Errorf("setting private permissions on %s%s: %w", path, suffix, err)
+			}
 		}
 	}
 	logger.Info.Printf("database opened path=%s", path)

@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/SwayKh/Motion/internal/config"
 	"github.com/SwayKh/Motion/internal/db"
@@ -41,7 +42,7 @@ func newTestEnvWithConfig(t *testing.T, mutate func(*config.Config)) *testEnv {
 		t.Fatalf("open test db: %v", err)
 	}
 
-	cfg := config.Load()
+	cfg := config.MustLoad()
 	cfg.Env = "test"
 	cfg.SecureCookies = false
 	cfg.DataDir = dir
@@ -399,11 +400,126 @@ func TestResetEmailLinksToExistingPage(t *testing.T) {
 		t.Fatalf("reset request = %d, body=%s", response.StatusCode, body)
 	}
 	outboxPath := filepath.Join(env.dir, "outbox.log")
-	data, err := os.ReadFile(outboxPath)
-	if err != nil {
-		t.Fatalf("read outbox: %v", err)
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		data, err := os.ReadFile(outboxPath)
+		if err == nil && strings.Contains(string(data), "/reset.html#token=") {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("reset email did not link to the reset page: %s (err=%v)", data, err)
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
-	if !strings.Contains(string(data), "/reset.html#token=") {
-		t.Fatalf("reset email does not link to the reset page: %s", data)
+}
+
+func TestDeleteVideoKeepsFilesWhenDatabaseDeleteFails(t *testing.T) {
+	env := newTestEnv(t)
+	video := env.seedVideo(t, models.StatusUploaded)
+	outputPath := filepath.Join("outputs", video.ID+"-out.mp4")
+	if err := os.WriteFile(outputPath, []byte("processed output"), 0o644); err != nil {
+		t.Fatalf("write output: %v", err)
+	}
+	queued, err := env.jobs.CreateQueued(video.ID, `{"operations":[{"type":"flip","orientation":1}]}`)
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := env.jobs.ClaimNext(); err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, 16, false, ""); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	if _, err := env.db.Exec(`
+		CREATE TRIGGER block_video_delete
+		BEFORE DELETE ON videos
+		BEGIN
+			SELECT RAISE(ABORT, 'blocked for test');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	response, body := doRequest(t, http.MethodDelete, env.url("/videos/"+video.ID), "", "")
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("delete with database failure = %d, body=%s, want 500", response.StatusCode, body)
+	}
+	if _, err := os.Stat(video.OriginalPath); err != nil {
+		t.Fatalf("original was removed before the database commit: %v", err)
+	}
+	if _, err := os.Stat(outputPath); err != nil {
+		t.Fatalf("output was removed before the database commit: %v", err)
+	}
+	if _, err := env.jobs.Get(queued.ID); err != nil {
+		t.Fatalf("job was removed before the database commit: %v", err)
+	}
+	if _, err := env.store.Get(video.ID); err != nil {
+		t.Fatalf("video was removed before the database commit: %v", err)
+	}
+
+	if _, err := env.db.Exec(`DROP TRIGGER block_video_delete`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	response, body = doRequest(t, http.MethodDelete, env.url("/videos/"+video.ID), "", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("retry delete = %d, body=%s", response.StatusCode, body)
+	}
+	if _, err := os.Stat(video.OriginalPath); !os.IsNotExist(err) {
+		t.Fatalf("original still exists after successful delete: %v", err)
+	}
+	if _, err := os.Stat(outputPath); !os.IsNotExist(err) {
+		t.Fatalf("output still exists after successful delete: %v", err)
+	}
+}
+
+func TestDeleteJobKeepsOutputWhenDatabaseDeleteFails(t *testing.T) {
+	env := newTestEnv(t)
+	video := env.seedVideo(t, models.StatusUploaded)
+	outputPath := filepath.Join("outputs", video.ID+"-out.mp4")
+	if err := os.WriteFile(outputPath, []byte("processed output"), 0o644); err != nil {
+		t.Fatalf("write output: %v", err)
+	}
+	queued, err := env.jobs.CreateQueued(video.ID, `{"operations":[{"type":"flip","orientation":1}]}`)
+	if err != nil {
+		t.Fatalf("create job: %v", err)
+	}
+	if _, err := env.jobs.ClaimNext(); err != nil {
+		t.Fatalf("claim job: %v", err)
+	}
+	if _, _, err := env.jobs.CompleteWithOutput(queued.ID, outputPath, 16, false, ""); err != nil {
+		t.Fatalf("complete job: %v", err)
+	}
+
+	if _, err := env.db.Exec(`
+		CREATE TRIGGER block_job_delete
+		BEFORE DELETE ON jobs
+		BEGIN
+			SELECT RAISE(ABORT, 'blocked for test');
+		END;
+	`); err != nil {
+		t.Fatalf("create trigger: %v", err)
+	}
+
+	response, body := doRequest(t, http.MethodDelete, env.url("/jobs/"+queued.ID), "", "")
+	if response.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("delete with database failure = %d, body=%s, want 500", response.StatusCode, body)
+	}
+	if _, err := os.Stat(outputPath); err != nil {
+		t.Fatalf("output was removed before the database commit: %v", err)
+	}
+	if _, err := env.jobs.Get(queued.ID); err != nil {
+		t.Fatalf("job was removed before the database commit: %v", err)
+	}
+
+	if _, err := env.db.Exec(`DROP TRIGGER block_job_delete`); err != nil {
+		t.Fatalf("drop trigger: %v", err)
+	}
+	response, body = doRequest(t, http.MethodDelete, env.url("/jobs/"+queued.ID), "", "")
+	if response.StatusCode != http.StatusOK {
+		t.Fatalf("retry delete = %d, body=%s", response.StatusCode, body)
+	}
+	if _, err := os.Stat(outputPath); !os.IsNotExist(err) {
+		t.Fatalf("output still exists after successful delete: %v", err)
 	}
 }
