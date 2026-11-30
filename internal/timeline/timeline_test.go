@@ -5,6 +5,8 @@ import (
 	"math"
 	"strings"
 	"testing"
+
+	"github.com/SwayKh/Motion/internal/models"
 )
 
 func validProject() *Project {
@@ -693,5 +695,180 @@ func TestValidateRejectsExtremeValues(t *testing.T) {
 				t.Fatalf("errors = %v, want code %q", errs, tt.code)
 			}
 		})
+	}
+}
+
+func TestBuildRenderPlanSingleClipAppliesExplicitOutput(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 24}, true
+	}
+	p := renderProject()
+	p.Render = RenderSettings{Width: 1280, Height: 720, FPS: 30}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if plan.Request.Output == nil {
+		t.Fatal("single-clip plan has no output settings")
+	}
+	want := models.OutputSettings{Width: 1280, Height: 720, FPS: 30}
+	if *plan.Request.Output != want {
+		t.Fatalf("output = %+v, want %+v", *plan.Request.Output, want)
+	}
+}
+
+func TestBuildRenderPlanSingleClipPreservesSourceWhenSettingsMatch(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 24}, true
+	}
+	p := renderProject()
+	p.Render = RenderSettings{Width: 640, Height: 360, FPS: 24}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if plan.Request.Output != nil {
+		t.Fatalf("output = %+v, want nil for unchanged source settings", *plan.Request.Output)
+	}
+}
+
+func TestBuildRenderPlanSingleClipSelectedFPSOnly(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 30}, true
+	}
+	p := renderProject()
+	p.Render = RenderSettings{FPS: 24}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if plan.Request.Output == nil || plan.Request.Output.FPS != 24 {
+		t.Fatalf("output = %+v, want fps 24", plan.Request.Output)
+	}
+}
+
+func TestBuildRenderPlanConcatUsesEffectiveSourceOutput(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 24}, true
+	}
+	p := &Project{
+		Name: "join", SchemaVersion: CurrentSchemaVersion,
+		Tracks: []Track{{
+			ID: "v1", Type: TrackVideo, Order: 0, Visible: true,
+			Clips: []Clip{
+				{ID: "c1", Kind: KindVideo, AssetID: "a1", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1},
+				{ID: "c2", Kind: KindVideo, AssetID: "a2", SourceIn: 0, SourceOut: 2, TimelineStart: 2, Volume: 1, Opacity: 1, Scale: 1},
+			},
+		}},
+	}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if plan.Request.Output == nil {
+		t.Fatal("concat plan has no output settings")
+	}
+	want := models.OutputSettings{Width: 640, Height: 360, FPS: 24}
+	if *plan.Request.Output != want {
+		t.Fatalf("output = %+v, want %+v", *plan.Request.Output, want)
+	}
+}
+
+func TestBuildRenderPlanConcatAppliesExplicitOutput(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 24}, true
+	}
+	p := &Project{
+		Name: "join", SchemaVersion: CurrentSchemaVersion,
+		Render: RenderSettings{Width: 1920, Height: 1080, FPS: 30},
+		Tracks: []Track{{
+			ID: "v1", Type: TrackVideo, Order: 0, Visible: true,
+			Clips: []Clip{
+				{ID: "c1", Kind: KindVideo, AssetID: "a1", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1},
+				{ID: "c2", Kind: KindVideo, AssetID: "a2", SourceIn: 0, SourceOut: 2, TimelineStart: 2, Volume: 1, Opacity: 1, Scale: 1},
+			},
+		}},
+	}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if plan.Request.Output == nil {
+		t.Fatal("concat plan has no output settings")
+	}
+	want := models.OutputSettings{Width: 1920, Height: 1080, FPS: 30}
+	if *plan.Request.Output != want {
+		t.Fatalf("output = %+v, want %+v", *plan.Request.Output, want)
+	}
+}
+
+func TestBuildRenderPlanSkipsHiddenAndMutedTracks(t *testing.T) {
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: 24}, true
+	}
+	p := &Project{
+		Name: "visibility", SchemaVersion: CurrentSchemaVersion,
+		Tracks: []Track{
+			{ID: "v1", Type: TrackVideo, Order: 0, Visible: true, Clips: []Clip{
+				{ID: "base", Kind: KindVideo, AssetID: "base", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1},
+			}},
+			{ID: "v2", Type: TrackVideo, Order: 1, Visible: false, Clips: []Clip{
+				{ID: "hidden", Kind: KindVideo, AssetID: "overlay", SourceIn: 0, SourceOut: 1, TimelineStart: 0.5, Volume: 1, Opacity: 1, Scale: 0.5},
+			}},
+			{ID: "t1", Type: TrackText, Order: 2, Visible: true, Clips: []Clip{
+				{ID: "title", Kind: KindText, Text: "Title", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1},
+			}},
+			{ID: "a1", Type: TrackAudio, Order: 3, Muted: true, Clips: []Clip{
+				{ID: "music", Kind: KindAudio, AssetID: "music", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1},
+			}},
+		},
+	}
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	compose := plan.Request.Operations[0].Compose
+	if compose == nil {
+		t.Fatal("expected compose plan")
+	}
+	if len(compose.Layers) != 2 {
+		t.Fatalf("layers = %d, want base + text only: %+v", len(compose.Layers), compose.Layers)
+	}
+	for _, layer := range compose.Layers {
+		if layer.VideoID == "overlay" {
+			t.Fatal("hidden video track leaked into the render plan")
+		}
+	}
+	if len(compose.Audio) != 1 || compose.Audio[0].VideoID != "base" {
+		t.Fatalf("audio = %+v, want only base audio", compose.Audio)
+	}
+}
+
+func TestBuildRenderPlanComposePreservesFractionalSourceFPS(t *testing.T) {
+	const ntsc = 24000.0 / 1001.0
+	resolve := func(id string) (Asset, bool) {
+		return Asset{ID: id, Duration: 30, Width: 640, Height: 360, HasVideo: true, HasAudio: true, FPS: ntsc}, true
+	}
+	p := renderProject()
+	p.Tracks = append(p.Tracks, Track{
+		ID: "t1", Type: TrackText, Order: 1, Visible: true,
+		Clips: []Clip{{ID: "title", Kind: KindText, Text: "Title", SourceIn: 0, SourceOut: 2, TimelineStart: 0, Volume: 1, Opacity: 1, Scale: 1}},
+	})
+
+	plan, err := BuildRenderPlan(p, resolve)
+	if err != nil {
+		t.Fatalf("BuildRenderPlan: %v", err)
+	}
+	if len(plan.Request.Operations) != 1 || plan.Request.Operations[0].Compose == nil {
+		t.Fatalf("operations = %+v, want compose", plan.Request.Operations)
+	}
+	if got := plan.Request.Operations[0].Compose.FPS; math.Abs(got-ntsc) > 0.01 {
+		t.Fatalf("compose fps = %.6f, want %.6f", got, ntsc)
 	}
 }

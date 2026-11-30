@@ -71,8 +71,8 @@ func BuildRenderPlan(p *Project, resolve AssetResolver) (RenderPlan, error) {
 
 	sort.SliceStable(visual, func(i, j int) bool { return visual[i].order < visual[j].order })
 
-	// The lowest video track is the background canvas. It must exist and begin
-	// at the origin so the output has a defined frame at t=0.
+	// The lowest video track is the background canvas. It must exist; a
+	// leading gap is filled by the compose renderer's black canvas.
 	baseIndex := -1
 	for i := range visual {
 		if visual[i].typ == TrackVideo {
@@ -89,15 +89,15 @@ func BuildRenderPlan(p *Project, resolve AssetResolver) (RenderPlan, error) {
 	}
 
 	primary := baseClips[0].AssetID
-	baseFPS := 0
+	var baseAsset Asset
+	baseFPS := 0.0
 	if resolve != nil {
 		asset, ok := resolve(primary)
 		if !ok {
 			return RenderPlan{}, fmt.Errorf("the first video clip references an asset that is missing or not accessible")
 		}
-		if asset.FPS > 0 {
-			baseFPS = int(math.Round(asset.FPS))
-		}
+		baseAsset = asset
+		baseFPS = asset.FPS
 	}
 	if baseFPS < 1 || baseFPS > 120 {
 		baseFPS = 0
@@ -113,7 +113,7 @@ func BuildRenderPlan(p *Project, resolve AssetResolver) (RenderPlan, error) {
 		baseMixIsDefault(baseClips) &&
 		(len(baseClips) == 1 || len(audioClips) == 0)
 	if simple {
-		return buildSimplePlan(p, baseClips, audioClips, primary, resolve)
+		return buildSimplePlan(p, baseClips, audioClips, primary, resolve, baseAsset, effectiveOutput(p, baseAsset, baseFPS))
 	}
 
 	plan, err := buildComposePlan(p, visual, baseIndex, audioClips, resolve, baseFPS)
@@ -150,8 +150,63 @@ func baseMixIsDefault(clips []Clip) bool {
 	return true
 }
 
+// effectiveOutput resolves the project's render settings against the base
+// source. A zero project setting means "use the source"; a zero source value
+// means "let the worker preserve or choose a sensible default".
+func effectiveOutput(p *Project, asset Asset, baseFPS float64) models.OutputSettings {
+	out := models.OutputSettings{
+		Width:  p.Render.Width,
+		Height: p.Render.Height,
+		FPS:    float64(p.Render.FPS),
+	}
+	if out.Width <= 0 {
+		out.Width = asset.Width
+	}
+	if out.Height <= 0 {
+		out.Height = asset.Height
+	}
+	if out.FPS <= 0 {
+		out.FPS = baseFPS
+	}
+	return out
+}
+
+// simpleOutput returns the output settings that must be applied to a simple
+// slice/concat render. A single clip can keep stream-copy behavior when the
+// explicit settings match the source; a multi-clip concat always needs the
+// effective settings so every segment is normalized consistently.
+func simpleOutput(p *Project, asset Asset, effective models.OutputSettings, multi bool) *models.OutputSettings {
+	if multi {
+		if effective.Width <= 0 && effective.Height <= 0 && effective.FPS <= 0 {
+			return nil
+		}
+		out := effective
+		return &out
+	}
+
+	out := models.OutputSettings{
+		Width:  p.Render.Width,
+		Height: p.Render.Height,
+		FPS:    float64(p.Render.FPS),
+	}
+	if out.Width > 0 || out.Height > 0 {
+		out.Width = effective.Width
+		out.Height = effective.Height
+	}
+	if out.Width > 0 && out.Height > 0 && out.Width == asset.Width && out.Height == asset.Height {
+		out.Width, out.Height = 0, 0
+	}
+	if out.FPS > 0 && asset.FPS > 0 && math.Abs(out.FPS-asset.FPS) < 0.01 {
+		out.FPS = 0
+	}
+	if out.Width <= 0 && out.Height <= 0 && out.FPS <= 0 {
+		return nil
+	}
+	return &out
+}
+
 // buildSimplePlan emits the original single-source operation list.
-func buildSimplePlan(p *Project, clips, audioClips []Clip, primary string, resolve AssetResolver) (RenderPlan, error) {
+func buildSimplePlan(p *Project, clips, audioClips []Clip, primary string, resolve AssetResolver, baseAsset Asset, effective models.OutputSettings) (RenderPlan, error) {
 	var ops []models.Operation
 
 	if len(clips) == 1 {
@@ -196,15 +251,18 @@ func buildSimplePlan(p *Project, clips, audioClips []Clip, primary string, resol
 
 	return RenderPlan{
 		PrimaryVideoID: primary,
-		Request:        models.ProcessRequest{Operations: ops},
-		Duration:       ProjectDuration(p),
+		Request: models.ProcessRequest{
+			Operations: ops,
+			Output:     simpleOutput(p, baseAsset, effective, len(clips) > 1),
+		},
+		Duration: ProjectDuration(p),
 	}, nil
 }
 
 // buildComposePlan describes the whole timeline as an ordered stack of layers
 // plus an audio mix.
-func buildComposePlan(p *Project, visual []visualTrack, baseIndex int, audioClips []Clip, resolve AssetResolver, baseFPS int) (*models.ComposePlan, error) {
-	fps := p.Render.FPS
+func buildComposePlan(p *Project, visual []visualTrack, baseIndex int, audioClips []Clip, resolve AssetResolver, baseFPS float64) (*models.ComposePlan, error) {
+	fps := float64(p.Render.FPS)
 	if fps <= 0 {
 		// Fall back to the background clip's frame rate so a 24 fps source does
 		// not silently become 30 fps. The renderer clamps the value.

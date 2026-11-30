@@ -229,3 +229,15 @@ func TestParseTimestamp(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateProcessRequestRejectsInternalOutputSettings(t *testing.T) {
+	req := models.ProcessRequest{
+		Operations: []models.Operation{{Type: "trim", Start: "0", End: "1"}},
+		Output:     &models.OutputSettings{Width: 1280, Height: 720, FPS: 30},
+	}
+	if err := ValidateProcessRequest(&models.Video{Duration: 2}, req); err == nil {
+		t.Fatal("quick-process request with output settings was accepted")
+	} else if !strings.Contains(err.Error(), "timeline renders") {
+		t.Fatalf("error = %q, want timeline-render explanation", err)
+	}
+}

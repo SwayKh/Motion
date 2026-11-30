@@ -73,6 +73,62 @@ test.describe("quick video processing", () => {
     expect(errors).toEqual([]);
   });
 
+
+  test("horizontal flip completes and downloads", async ({ page }) => {
+    await register(page);
+    await uploadFile(page, fixture("clip.mp4"));
+    await addOperation(page, "Flip", async (p) => {
+      await p.selectOption("#flipDir", "1");
+    });
+    const result = await processAndWait(page);
+    expect(result).toContain("Ready");
+    const file = await downloadCurrentResult(page);
+    const info = probe(file);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 640, height: 360 });
+    expect(info.streams.some((s) => s.codec_type === "audio")).toBeTruthy();
+    fs.rmSync(file, { force: true });
+  });
+
+  test("vertical flip completes and downloads", async ({ page }) => {
+    await register(page);
+    await uploadFile(page, fixture("clip.mp4"));
+    await addOperation(page, "Flip", async (p) => {
+      await p.selectOption("#flipDir", "0");
+    });
+    const result = await processAndWait(page);
+    expect(result).toContain("Ready");
+    const file = await downloadCurrentResult(page);
+    const info = probe(file);
+    expect(info.streams.some((s) => s.codec_type === "video")).toBeTruthy();
+    fs.rmSync(file, { force: true });
+  });
+
+  test("invalid trim values are rejected with a clear error", async ({ page }) => {
+    await register(page);
+    await uploadFile(page, fixture("clip.mp4"));
+    await addOperation(page, "Trim", async (p) => {
+      await p.fill("#trimStart", "5");
+      await p.fill("#trimEnd", "2");
+    });
+    await page.click("#processBtn");
+    await expect(page.locator("#toastContainer")).toContainText(/start must be before end/i);
+    await expect(page.locator("#processBtn")).toBeEnabled();
+    await expect(page.locator("#jobBody")).toContainText(/Process your edits/i);
+  });
+
+  test("trim beyond the source duration is rejected", async ({ page }) => {
+    await register(page);
+    await uploadFile(page, fixture("clip.mp4"));
+    await addOperation(page, "Trim", async (p) => {
+      await p.fill("#trimStart", "0");
+      await p.fill("#trimEnd", "99");
+    });
+    await page.click("#processBtn");
+    await expect(page.locator("#toastContainer")).toContainText(/trim end exceeds video duration/i);
+    await expect(page.locator("#processBtn")).toBeEnabled();
+  });
+
   test("extract audio produces a downloadable MP3", async ({ page }) => {
     await register(page);
     await uploadFile(page, fixture("clip.mp4"));

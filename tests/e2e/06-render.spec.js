@@ -13,6 +13,8 @@ const {
   trackRows,
   saveProject,
   setRangeValue,
+  seekOnRuler,
+  dragLocator,
 } = require("./helpers");
 
 function probe(filePath) {
@@ -83,6 +85,94 @@ async function downloadRender(page) {
   await download.saveAs(target);
   return target;
 }
+
+
+async function openSimpleProject(page) {
+  await register(page);
+  await uploadFile(page, fixture("black.mp4"));
+  await selectVideo(page, "black.mp4");
+  await openEditorWithSelectedVideo(page);
+  await expect(clips(page)).toHaveCount(1);
+  await expect(page.locator(".tl-clip.has-media")).toHaveCount(1, { timeout: 20_000 });
+}
+
+test.describe("simple timeline rendering settings", () => {
+  test("single-clip render honors resolution and frame rate", async ({ page }) => {
+    await openSimpleProject(page);
+    await page.selectOption("#renderResolution", "1280x720");
+    await page.selectOption("#renderFps", "30");
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    const file = await downloadRender(page);
+    const info = probe(file);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 1280, height: 720, r_frame_rate: "30/1" });
+    fs.rmSync(file, { force: true });
+  });
+
+
+  test("leading gap renders with a black canvas", async ({ page }) => {
+    await openSimpleProject(page);
+    await dragLocator(page, clips(page).first(), 60, 0);
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    const file = await downloadRender(page);
+    const info = probe(file);
+    expect(Number(info.format.duration)).toBeGreaterThan(6.5);
+    expect(Number(info.format.duration)).toBeLessThan(8.5);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 640, height: 360, r_frame_rate: "24/1" });
+    expect(info.streams.some((s) => s.codec_type === "audio")).toBeTruthy();
+    fs.rmSync(file, { force: true });
+  });
+
+  test("internal gap renders with a black canvas", async ({ page }) => {
+    await openSimpleProject(page);
+    await seekOnRuler(page, 3);
+    await page.click("#splitBtn");
+    await expect(clips(page)).toHaveCount(2);
+    await dragLocator(page, clips(page).nth(1), 60, 0);
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    const file = await downloadRender(page);
+    const info = probe(file);
+    expect(Number(info.format.duration)).toBeGreaterThan(6.5);
+    expect(Number(info.format.duration)).toBeLessThan(8.5);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 640, height: 360, r_frame_rate: "24/1" });
+    fs.rmSync(file, { force: true });
+  });
+
+  test("multi-clip render honors selected resolution and frame rate", async ({ page }) => {
+    await openSimpleProject(page);
+    await seekOnRuler(page, 3);
+    await page.click("#splitBtn");
+    await expect(clips(page)).toHaveCount(2);
+    await page.selectOption("#renderResolution", "854x480");
+    await page.selectOption("#renderFps", "24");
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    const file = await downloadRender(page);
+    const info = probe(file);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 854, height: 480, r_frame_rate: "24/1" });
+    fs.rmSync(file, { force: true });
+  });
+
+  test("multi-clip source-fps render does not fall back to 30 fps", async ({ page }) => {
+    await openSimpleProject(page);
+    await seekOnRuler(page, 3);
+    await page.click("#splitBtn");
+    await expect(clips(page)).toHaveCount(2);
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    const file = await downloadRender(page);
+    const info = probe(file);
+    const video = info.streams.find((s) => s.codec_type === "video");
+    expect(video).toMatchObject({ codec_name: "h264", width: 640, height: 360, r_frame_rate: "24/1" });
+    fs.rmSync(file, { force: true });
+  });
+});
 
 test.describe("timeline rendering", () => {
   test("compose render with video, image, text and audio completes and downloads", async ({ page }) => {
@@ -157,6 +247,17 @@ test.describe("timeline rendering", () => {
     await expect(page.locator("#renderOutput")).toBeHidden();
   });
 
+
+  test("timeline render is visible in library job history", async ({ page }) => {
+    await openSimpleProject(page);
+    await page.click("#renderBtn");
+    await waitForRender(page, "Render complete.");
+    await page.goto("/app.html");
+    await selectVideo(page, "black.mp4");
+    await page.locator(".history-details summary").click();
+    await expect(page.locator("#historyBody")).toContainText(/Completed/);
+  });
+
   test("reloading a saved project preserves its clips", async ({ page }) => {
     await openComposeProject(page);
     await page.fill("#projectNameInput", "Render project");
@@ -169,5 +270,7 @@ test.describe("timeline rendering", () => {
     await expect(page.locator(".tl-clip.image")).toHaveCount(1);
     await expect(page.locator(".tl-clip.text")).toHaveCount(1);
     await expect(page.locator(".tl-clip.audio")).toHaveCount(1);
+    await expect(page.locator("#renderResolution")).toHaveValue("854x480");
+    await expect(page.locator("#renderFps")).toHaveValue("24");
   });
 });

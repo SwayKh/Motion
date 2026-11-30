@@ -145,6 +145,33 @@ func (p *Processor) VideoCodec(codec string) *Processor {
 	return p
 }
 
+// SetOutput applies the requested render canvas to the final video stream.
+// Zero values leave that dimension or the source frame rate untouched. When a
+// setting changes, the video stream is re-encoded rather than stream-copied.
+func (p *Processor) SetOutput(width, height int, fps float64) *Processor {
+	if p.disableVideo || p.video == nil {
+		return p
+	}
+	if width > 0 && height > 0 {
+		p.video = p.video.
+			Filter("scale", ffmpeg_go.Args{fmt.Sprintf("%d:%d:force_original_aspect_ratio=decrease", width, height)}).
+			Filter("pad", ffmpeg_go.Args{fmt.Sprintf("%d:%d:(ow-iw)/2:(oh-ih)/2", width, height)}).
+			Filter("setsar", ffmpeg_go.Args{"1"})
+		p.videoModified = true
+	}
+	if fps > 0 {
+		p.video = p.video.Filter("fps", ffmpeg_go.Args{formatSeconds(fps)})
+		p.videoModified = true
+		mode := "cfr"
+		p.fpsMode = &mode
+	}
+	if p.videoModified {
+		p.kwArgs["c:v"] = "libx264"
+		p.kwArgs["pix_fmt"] = "yuv420p"
+	}
+	return p
+}
+
 func (p *Processor) VSync(mode int) *Processor {
 	var value string
 	switch mode {

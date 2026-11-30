@@ -144,7 +144,7 @@ func (s *VideoService) Upload(file multipart.File, header *multipart.FileHeader,
 
 	id := uuid.NewString()
 
-	tmp, err := s.st.NewTempFile("upload-*" + ext)
+	tmp, err := s.st.NewTempFile("motion-upload-*" + ext)
 	if err != nil {
 		logger.Error.Printf("creating upload scratch file: %v", err)
 		return nil, internalUploadError("failed to save uploaded file", err)
@@ -394,8 +394,9 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 		return result, fmt.Errorf("this video has no audio track to extract")
 	}
 
-	if err := os.MkdirAll(st.OutputDir(), 0o755); err != nil {
-		return result, fmt.Errorf("creating output directory: %w", err)
+	if err := os.MkdirAll(st.OutputDir(), 0o700); err != nil {
+		logger.Error.Printf("job=%s creating output directory: %v", in.Job.ID, err)
+		return result, fmt.Errorf("failed to prepare output storage")
 	}
 
 	tempPath := st.OutputPath("." + in.Job.ID + ".part" + outputExt)
@@ -418,7 +419,10 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 				return result, ctxErr
 			}
 			logger.Error.Printf("job=%s compose failed err=%v", in.Job.ID, err)
-			return result, fmt.Errorf("timeline rendering failed; %v", err)
+			// FFmpeg diagnostics can contain server paths and filter details.
+			// Keep those in the server log and return a stable client-facing
+			// message; the owning user still gets the job failure.
+			return result, fmt.Errorf("timeline rendering failed")
 		}
 	} else {
 		if err := processPipeline(ctx, in, srcPath, meta, tempPath); err != nil {
@@ -449,7 +453,8 @@ func ProcessJob(ctx context.Context, in ProcessInput) (ProcessResult, error) {
 	storedPath, encrypted, wrappedKey, err := st.EncryptOutput(tempPath, in.Job.ID+outputExt)
 	if err != nil {
 		_ = os.Remove(tempPath)
-		return result, fmt.Errorf("saving processing output: %w", err)
+		logger.Error.Printf("job=%s saving processing output: %v", in.Job.ID, err)
+		return result, fmt.Errorf("failed to save processing output")
 	}
 	if err := ctx.Err(); err != nil {
 		_ = st.Remove(storedPath)
@@ -563,6 +568,10 @@ func processPipeline(ctx context.Context, in ProcessInput, srcPath string, meta 
 		return fmt.Errorf("no valid operations provided")
 	}
 
+	if in.Request.Output != nil {
+		processor.SetOutput(in.Request.Output.Width, in.Request.Output.Height, in.Request.Output.FPS)
+	}
+
 	processor.OnProgress(func(progress float64) {
 		if ctx.Err() != nil {
 			return
@@ -660,14 +669,39 @@ func processConcat(ctx context.Context, in ProcessInput, srcPath string, meta *m
 	}
 
 	width, height := concatDimensions(in.Video, meta)
-	fps := concatFrameRate
+	fps := float64(concatFrameRate)
+	if in.Video != nil && in.Video.FrameRate > 0 {
+		fps = in.Video.FrameRate
+	}
+	if in.Request.Output != nil {
+		if in.Request.Output.Width > 0 {
+			width = in.Request.Output.Width
+		}
+		if in.Request.Output.Height > 0 {
+			height = in.Request.Output.Height
+		}
+		if in.Request.Output.FPS > 0 {
+			fps = in.Request.Output.FPS
+		}
+	}
+	width &^= 1
+	height &^= 1
+	if width < 2 {
+		width = 2
+	}
+	if height < 2 {
+		height = 2
+	}
+	if fps < 1 || fps > 120 {
+		fps = float64(concatFrameRate)
+	}
 
-	scratch, err := os.MkdirTemp(in.Storage.TempDir(), "concat-*")
+	scratch, err := os.MkdirTemp(in.Storage.TempDir(), "motion-concat-*")
 	if err != nil {
 		if err := os.MkdirAll(in.Storage.TempDir(), 0o700); err != nil {
 			return err
 		}
-		scratch, err = os.MkdirTemp(in.Storage.TempDir(), "concat-*")
+		scratch, err = os.MkdirTemp(in.Storage.TempDir(), "motion-concat-*")
 		if err != nil {
 			return err
 		}
@@ -714,12 +748,19 @@ func processConcat(ctx context.Context, in ProcessInput, srcPath string, meta *m
 		return err
 	}
 
+	// The concat demuxer can copy the normalized MPEG-TS segments, but a copy
+	// leaves r_frame_rate/avg_frame_rate unreliable (often 240/1 for 30 fps
+	// input). Re-encode the final video stream at the requested rate so the
+	// output metadata and actual frame cadence match the user's setting. Audio
+	// is still copied from the normalized segments.
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
 		"-f", "concat", "-safe", "0",
 		"-protocol_whitelist", "file",
 		"-i", listPath,
-		"-c", "copy",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		"-r", formatSeconds(fps),
+		"-c:a", "copy",
 		"-bsf:a", "aac_adtstoasc",
 		tempPath,
 	}
@@ -769,7 +810,7 @@ func sourceHasAudio(ctx context.Context, path string) bool {
 // normalizeClip transcodes one clip into a consistent MPEG-TS segment. A silent
 // audio track is synthesised for clips without audio so the concat demuxer can
 // join segments that do and do not carry sound.
-func normalizeClip(ctx context.Context, inputPath, outputPath, start, end string, width, height, fps int, hasAudio bool) error {
+func normalizeClip(ctx context.Context, inputPath, outputPath, start, end string, width, height int, fps float64, hasAudio bool) error {
 	args := []string{"-hide_banner", "-loglevel", "error", "-y"}
 
 	duration := 0.0
@@ -800,8 +841,8 @@ func normalizeClip(ctx context.Context, inputPath, outputPath, start, end string
 	}
 
 	videoFilter := fmt.Sprintf(
-		"scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%d",
-		width, height, width, height, fps,
+		"scale=%d:%d:force_original_aspect_ratio=decrease,pad=%d:%d:(ow-iw)/2:(oh-ih)/2,setsar=1,fps=%s",
+		width, height, width, height, formatSeconds(fps),
 	)
 
 	if hasAudio {
@@ -860,7 +901,7 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 	}
 	width &^= 1
 	height &^= 1
-	fps := concatFrameRate
+	fps := float64(concatFrameRate)
 	if plan.FPS > 0 {
 		fps = plan.FPS
 	}
@@ -878,12 +919,12 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 	// Text layers are written to server-owned files and passed with textfile=.
 	// Inline drawtext values are impossible to escape reliably, and an injected
 	// option (fontfile=, textfile=) would let a project read local files.
-	textDir, err := os.MkdirTemp(in.Storage.TempDir(), "compose-text-*")
+	textDir, err := os.MkdirTemp(in.Storage.TempDir(), "motion-compose-text-*")
 	if err != nil {
 		if mkErr := os.MkdirAll(in.Storage.TempDir(), 0o700); mkErr != nil {
 			return fmt.Errorf("creating text scratch directory: %w", mkErr)
 		}
-		textDir, err = os.MkdirTemp(in.Storage.TempDir(), "compose-text-*")
+		textDir, err = os.MkdirTemp(in.Storage.TempDir(), "motion-compose-text-*")
 		if err != nil {
 			return fmt.Errorf("creating text scratch directory: %w", err)
 		}
@@ -907,8 +948,8 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 	// A black canvas of the exact output length is the base every layer is
 	// composited onto, so gaps and uncovered areas stay black.
 	filters = append(filters, fmt.Sprintf(
-		"color=c=black:s=%dx%d:r=%d:d=%s[bg]",
-		width, height, fps, formatSeconds(duration),
+		"color=c=black:s=%dx%d:r=%s:d=%s[bg]",
+		width, height, formatSeconds(fps), formatSeconds(duration),
 	))
 
 	current := "bg"
@@ -1036,7 +1077,7 @@ func processCompose(ctx context.Context, in ProcessInput, srcPath string, meta *
 	}
 	args = append(args,
 		"-t", formatSeconds(duration),
-		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", strconv.Itoa(fps),
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-r", formatSeconds(fps),
 	)
 	if hasAudioOut {
 		args = append(args, "-c:a", "aac", "-ar", "48000", "-ac", "2")

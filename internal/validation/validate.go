@@ -16,6 +16,9 @@ const (
 )
 
 func ValidateProcessRequest(video *models.Video, req models.ProcessRequest) error {
+	if req.Output != nil {
+		return fmt.Errorf("output settings are only supported for timeline renders")
+	}
 	if len(req.Operations) == 0 {
 		return fmt.Errorf("operations cannot be empty")
 	}

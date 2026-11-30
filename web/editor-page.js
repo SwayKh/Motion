@@ -47,11 +47,14 @@
   let saving = false;
   let openSeq = 0;
   let dirty = false;
+  let dirtyVersion = 0;
   let pendingSave = false;
   let renderJobId = null;
   let renderPollTimer = null;
   const audioEls = new Map();
   const overlayEls = new Map();
+  let previewAudioContext = null;
+  const previewAudioGains = new WeakMap();
   const thumbs = new Map(); // assetId -> { ready, url, duration, failed }
   const waves = new Map(); // assetId -> { ready, url, duration, failed }
 
@@ -314,11 +317,73 @@
     playBtn.textContent = playing ? "Pause" : "Play";
   }
 
+  function ensurePreviewAudioContext() {
+    if (previewAudioContext) {
+      if (previewAudioContext.state === "suspended") {
+        previewAudioContext.resume().catch(() => {});
+      }
+      return previewAudioContext;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return null;
+    try {
+      previewAudioContext = new Ctx();
+    } catch (e) {
+      return null;
+    }
+    return previewAudioContext;
+  }
+
+  // HTMLMediaElement.volume is capped at 1, but the timeline volume control
+  // and the renderer support levels above 100%. Route boosted audio through a
+  // Web Audio gain node so the preview does not silently clamp the control.
+  function setPreviewVolume(el, volume) {
+    if (!el) return;
+    const value = Math.max(0, Number(volume) || 0);
+    let nodes = previewAudioGains.get(el);
+    if (value <= 1 && !nodes) {
+      el.volume = Math.min(1, value);
+      el.muted = value <= 0;
+      return;
+    }
+    const ctx = ensurePreviewAudioContext();
+    if (!ctx) {
+      el.volume = Math.min(1, value);
+      el.muted = value <= 0;
+      return;
+    }
+    if (!nodes) {
+      try {
+        const source = ctx.createMediaElementSource(el);
+        const gain = ctx.createGain();
+        source.connect(gain).connect(ctx.destination);
+        nodes = { source, gain };
+        previewAudioGains.set(el, nodes);
+      } catch (e) {
+        el.volume = Math.min(1, value);
+        el.muted = value <= 0;
+        return;
+      }
+    }
+    el.volume = 1;
+    el.muted = false;
+    nodes.gain.gain.value = value;
+  }
+
+  function releasePreviewAudio(el) {
+    const nodes = previewAudioGains.get(el);
+    if (!nodes) return;
+    try {
+      nodes.source.disconnect();
+      nodes.gain.disconnect();
+    } catch (e) {}
+    previewAudioGains.delete(el);
+  }
+
   function preparePreviewClip(clip, t) {
     const target = Math.max(0, clip.sourceIn + (t - clip.timelineStart));
-    const clipVolume = Math.min(1, Math.max(0, clip.volume == null ? 1 : clip.volume));
-    video.volume = clipVolume;
-    video.muted = clipVolume <= 0;
+    const clipVolume = Math.max(0, clip.volume == null ? 1 : clip.volume);
+    setPreviewVolume(video, clipVolume);
     video.style.opacity = String(clip.opacity == null ? 1 : clip.opacity);
     if (video.dataset.assetId !== clip.assetId) {
       video.dataset.assetId = clip.assetId;
@@ -380,25 +445,65 @@
     currentPreviewClipId = clip.id;
   }
 
-  function overlayGeometry(clip) {
-    const renderW = project.render.width || 1920;
-    const renderH = project.render.height || 1080;
-    const sx = previewFrame.clientWidth / renderW;
-    const sy = previewFrame.clientHeight / renderH;
-    // The renderer scales overlays from their intrinsic pixel size
-    // (`scale=iw*s:ih*s`), not from the canvas, so mirror that here.
-    const asset = assetMeta.get(clip.assetId);
-    const srcW = asset && asset.width ? asset.width : renderW;
-    const srcH = asset && asset.height ? asset.height : renderH;
-    const scale = clip.scale == null ? 1 : clip.scale;
+  // effectiveRenderSize returns the canvas the renderer will use. An empty
+  // project setting means "source", so derive it from the background clip
+  // rather than assuming 1920x1080.
+  function effectiveRenderSize() {
+    const render = project.render || {};
+    let width = Number(render.width) || 0;
+    let height = Number(render.height) || 0;
+    if (width > 0 && height > 0) return { width, height };
+
+    const base = firstVisibleVideoTrack();
+    const clip = base && base.clips ? base.clips[0] : null;
+    const asset = clip && clip.assetId ? assetMeta.get(clip.assetId) : null;
+    if (width <= 0) {
+      width = (asset && asset.width) || video.videoWidth || 1920;
+    }
+    if (height <= 0) {
+      height = (asset && asset.height) || video.videoHeight || 1080;
+    }
+    return { width, height };
+  }
+
+  // previewContentRect maps the render canvas into the preview frame using the
+  // same contain/letterbox behavior as the base video. Overlays are positioned
+  // in render-canvas pixels and then scaled into this rectangle.
+  function previewContentRect() {
+    const { width: renderW, height: renderH } = effectiveRenderSize();
+    const frameW = previewFrame.clientWidth;
+    const frameH = previewFrame.clientHeight;
+    const scale = Math.min(frameW / renderW, frameH / renderH);
+    const width = renderW * scale;
+    const height = renderH * scale;
     return {
-      left: (clip.x || 0) * sx,
-      top: (clip.y || 0) * sy,
-      width: srcW * scale * sx,
-      height: srcH * scale * sy,
-      scale,
       renderW,
-      sx,
+      renderH,
+      scale,
+      left: (frameW - width) / 2,
+      top: (frameH - height) / 2,
+      width,
+      height,
+    };
+  }
+
+  function overlayGeometry(clip) {
+    const rect = previewContentRect();
+    const asset = assetMeta.get(clip.assetId);
+    const scale = clip.scale == null ? 1 : clip.scale;
+    const srcW = asset && asset.width ? asset.width : rect.renderW;
+    const srcH = asset && asset.height ? asset.height : rect.renderH;
+    return {
+      left: rect.left + (clip.x || 0) * rect.scale,
+      top: rect.top + (clip.y || 0) * rect.scale,
+      width: srcW * scale * rect.scale,
+      height: srcH * scale * rect.scale,
+      fontSize: 36 * scale * rect.scale,
+      scale,
+      renderW: rect.renderW,
+      renderH: rect.renderH,
+      sx: rect.scale,
+      sy: rect.scale,
     };
   }
 
@@ -430,8 +535,9 @@
           el.textContent = clip.text || "";
           el.style.left = geo.left + "px";
           el.style.top = geo.top + "px";
-          el.style.transform = "scale(" + geo.scale + ")";
-          el.style.transformOrigin = "top left";
+          el.style.fontSize = geo.fontSize + "px";
+          el.style.transform = "none";
+          el.style.maxWidth = "none";
           el.style.opacity = String(opacity);
           continue;
         }
@@ -457,12 +563,12 @@
         el.style.left = geo.left + "px";
         el.style.top = geo.top + "px";
         el.style.width = geo.width + "px";
+        el.style.height = geo.height + "px";
         el.style.opacity = String(opacity);
         if (isImageClip) continue;
         const target = clip.sourceIn + (t - clip.timelineStart);
-        const clipVolume = Math.min(1, Math.max(0, clip.volume == null ? 1 : clip.volume));
-        el.muted = clipVolume <= 0;
-        el.volume = clipVolume;
+        const clipVolume = Math.max(0, clip.volume == null ? 1 : clip.volume);
+        setPreviewVolume(el, clipVolume);
         if (el.readyState >= 1 && Math.abs(el.currentTime - target) > (playing ? 0.3 : 0.05)) {
           try {
             el.currentTime = Math.max(0, target);
@@ -479,6 +585,7 @@
 
     for (const [id, el] of overlayEls) {
       if (!active.has(id)) {
+        releasePreviewAudio(el);
         el.remove();
         overlayEls.delete(id);
       }
@@ -488,6 +595,7 @@
   function stopAudio(id) {
     const el = audioEls.get(id);
     if (!el) return;
+    releasePreviewAudio(el);
     try {
       el.pause();
     } catch (e) {}
@@ -505,13 +613,17 @@
   function stopOverlay(id) {
     const el = overlayEls.get(id);
     if (el) {
+      releasePreviewAudio(el);
       el.remove();
       overlayEls.delete(id);
     }
   }
 
   function stopAllOverlays() {
-    for (const el of overlayEls.values()) el.remove();
+    for (const el of overlayEls.values()) {
+      releasePreviewAudio(el);
+      el.remove();
+    }
     overlayEls.clear();
   }
 
@@ -543,7 +655,7 @@
             } catch (e) {}
           }
           el.playbackRate = speed;
-          el.volume = Math.min(1, Math.max(0, clip.volume == null ? 1 : clip.volume));
+          setPreviewVolume(el, clip.volume == null ? 1 : clip.volume);
           if (el.paused) el.play().catch(() => {});
         } else if (!el.paused) {
           el.pause();
@@ -596,6 +708,9 @@
       toast("Add a clip to the timeline first", "warn");
       return;
     }
+    if (previewAudioContext && previewAudioContext.state === "suspended") {
+      previewAudioContext.resume().catch(() => {});
+    }
     if (playhead >= totalDuration() - 0.05) seek(0);
     playing = true;
     lastTs = 0;
@@ -642,6 +757,7 @@
   // ---------- persistence ----------
   function markDirty() {
     dirty = true;
+    dirtyVersion++;
     clearTimeout(saveTimer);
     saveTimer = setTimeout(saveNow, 1200);
   }
@@ -653,9 +769,10 @@
     }
     clearTimeout(saveTimer);
     saving = true;
-    // Capture the project being saved: opening or creating another timeline
-    // while the request is in flight must not retarget the response.
+    // Capture both the project and the dirty generation. Edits made while the
+    // request is in flight must not be marked clean by an older response.
     const target = project;
+    const version = dirtyVersion;
     saveStatus.textContent = "Saving…";
     try {
       let res;
@@ -692,7 +809,7 @@
       }
       target.id = data.id || target.id;
       target.revision = data.revision || target.revision;
-      dirty = false;
+      if (dirtyVersion === version) dirty = false;
       saveStatus.textContent = "Saved " + new Date().toLocaleTimeString();
       loadProjects();
     } catch (e) {
@@ -786,14 +903,23 @@
     await waitForSave();
     if (dirty) await saveNow();
     await waitForSave();
+    // If the user edited while the save was in flight, save that generation
+    // too before changing projects.
+    if (dirty) await saveNow();
+    await waitForSave();
+    return !dirty;
   }
 
   // openSeq makes only the most recent project request win, so a slow load
   // cannot overwrite a project the user opened afterwards.
   async function openProject(id) {
     const seq = ++openSeq;
-    await flushSave();
+    const saved = await flushSave();
     if (seq !== openSeq) return;
+    if (!saved) {
+      toast("Save failed; staying on the current timeline", "error");
+      return;
+    }
     try {
       const res = await apiFetch("/api/timeline-projects/" + encodeURIComponent(id), { cache: "no-store" });
       if (!res.ok) {
@@ -1362,10 +1488,11 @@
       found.clip.volume = Number(clipVolume.value);
       volumeValue.textContent = Math.round(found.clip.volume * 100) + "%";
       if (found.clip.kind === "video" && found.track === firstVisibleVideoTrack()) {
-        video.volume = Math.min(1, Math.max(0, found.clip.volume));
-        video.muted = found.clip.volume <= 0;
+        setPreviewVolume(video, found.clip.volume);
       }
       markDirty();
+      renderOverlays(playhead);
+      syncAudio(playhead, playing);
     };
     clipVolume.addEventListener("input", volume);
 
@@ -1597,7 +1724,10 @@
     });
     $("newProjectBtn").addEventListener("click", async () => {
       if (!confirm("Start a new timeline? The current one is saved automatically.")) return;
-      await flushSave();
+      if (!(await flushSave())) {
+        toast("Save failed; staying on the current timeline", "error");
+        return;
+      }
       resetProject();
     });
     $("saveBtn").addEventListener("click", saveNow);
@@ -1606,7 +1736,7 @@
       markDirty();
     });
     document.addEventListener("visibilitychange", () => {
-      if (document.visibilityState === "hidden" && project.id) saveNow();
+      if (document.visibilityState === "hidden" && dirty) saveNow();
     });
   }
 
@@ -1691,8 +1821,13 @@
         await apiFetch("/api/jobs/" + encodeURIComponent(renderJobId) + "/cancel", { method: "POST" });
       } catch (e) {}
     });
-    $("renderResolution").addEventListener("change", markDirty);
-    $("renderFps").addEventListener("change", markDirty);
+    const updateRenderSettings = () => {
+      project.render = readRenderSettings();
+      markDirty();
+      renderOverlays(playhead);
+    };
+    $("renderResolution").addEventListener("change", updateRenderSettings);
+    $("renderFps").addEventListener("change", updateRenderSettings);
     if (speedSelect) speedSelect.addEventListener("change", () => applySpeed(speedSelect.value));
     $("fullscreenBtn").addEventListener("click", toggleFullscreen);
 

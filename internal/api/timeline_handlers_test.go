@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"testing"
@@ -136,6 +137,42 @@ func TestRenderTimelineQueues(t *testing.T) {
 	}
 	if job.Operations[0].Start != "1" || job.Operations[0].End != "3" {
 		t.Fatalf("slice op = %+v", job.Operations[0])
+	}
+}
+
+func TestRenderTimelinePersistsOutputSettings(t *testing.T) {
+	env := newTestEnv(t)
+	video := env.seedVideo(t, models.StatusUploaded)
+
+	body := fmt.Sprintf(`{"project": {
+		"name": "Settings",
+		"schemaVersion": 1,
+		"render": {"width": 1280, "height": 720, "fps": 30},
+		"tracks": [{
+			"id": "v1", "type": "video", "order": 0, "visible": true,
+			"clips": [{"id": "c1", "kind": "video", "assetId": %q,
+				"sourceIn": 0, "sourceOut": 2, "timelineStart": 0}]
+		}]
+	}}`, video.ID)
+	resp, responseBody := doRequest(t, http.MethodPost, env.url("/api/timeline/render"), body, "application/json")
+	if resp.StatusCode != http.StatusAccepted {
+		t.Fatalf("render status = %d, body=%s", resp.StatusCode, responseBody)
+	}
+	job := decodeJSON[jobResponse](t, responseBody)
+	stored, err := env.jobs.Get(job.ID)
+	if err != nil {
+		t.Fatalf("load job: %v", err)
+	}
+	var request models.ProcessRequest
+	if err := json.Unmarshal([]byte(stored.Operations), &request); err != nil {
+		t.Fatalf("decode stored request: %v", err)
+	}
+	if request.Output == nil {
+		t.Fatal("stored timeline job has no output settings")
+	}
+	want := models.OutputSettings{Width: 1280, Height: 720, FPS: 30}
+	if *request.Output != want {
+		t.Fatalf("stored output = %+v, want %+v", *request.Output, want)
 	}
 }
 

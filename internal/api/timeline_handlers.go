@@ -52,6 +52,8 @@ func (d *Deps) timelineAssetResolver(user *models.User) timeline.AssetResolver {
 		return timeline.Asset{
 			ID:       video.ID,
 			Duration: video.Duration,
+			Width:    video.Width,
+			Height:   video.Height,
 			HasVideo: !video.IsImage() && video.OriginalPath != "",
 			// Audio stream presence is verified by the renderer, which is the
 			// only place that can probe the file cheaply.
@@ -299,6 +301,10 @@ func RenderTimelineHandler(d *Deps, manager *job.Manager) http.HandlerFunc {
 			d.Cfg.MaxGlobalConcurrentJobs,
 			d.Cfg.MaxOutputsPerUser,
 		)
+		if errors.Is(err, db.ErrVideoNotFound) {
+			writeError(w, http.StatusNotFound, "the primary video is no longer available")
+			return
+		}
 		if errors.Is(err, db.ErrActiveJob) {
 			writeError(w, http.StatusConflict, "the source video already has an active job")
 			return

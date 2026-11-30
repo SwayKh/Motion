@@ -46,18 +46,18 @@ func IsTerminalJobStatus(status string) bool {
 
 type Video struct {
 	ID     string
-	UserID *string
+	UserID *string `json:"-"`
 
-	OriginalPath string
+	OriginalPath string `json:"-"`
 	OriginalName string
-	OutputPath   string
+	OutputPath   string `json:"-"`
 
 	Status   string
 	Progress float64
 
 	FileSize int64
 
-	Operations string
+	Operations string `json:"-"`
 
 	Duration float64
 	Width    int
@@ -74,9 +74,9 @@ type Video struct {
 	// Encryption at rest. Encrypted/EncKey describe the original upload;
 	// OutputEncrypted/OutputEncKey describe the current processed output.
 	Encrypted       bool
-	EncKey          string
+	EncKey          string `json:"-"`
 	OutputEncrypted bool
-	OutputEncKey    string
+	OutputEncKey    string `json:"-"`
 
 	CreatedAt time.Time
 }
@@ -87,20 +87,20 @@ type Job struct {
 	VideoID   string
 	VideoName string
 
-	SourcePath string
+	SourcePath string `json:"-"`
 
-	Operations string
+	Operations string `json:"-"`
 
 	Status   string
 	Progress float64
 
-	OutputPath string
+	OutputPath string `json:"-"`
 	OutputType string
 	OutputSize int64
 
 	// Encryption at rest for the job output.
 	Encrypted bool
-	EncKey    string
+	EncKey    string `json:"-"`
 
 	Error string
 
@@ -113,6 +113,19 @@ type Job struct {
 
 type ProcessRequest struct {
 	Operations []Operation `json:"operations"`
+
+	// Output carries the effective render dimensions and frame rate for
+	// timeline jobs. It is internal to the render pipeline; direct quick-process
+	// requests reject it during validation.
+	Output *OutputSettings `json:"output,omitempty"`
+}
+
+// OutputSettings describes the requested render canvas. Zero values mean
+// "preserve the source" where the pipeline supports it.
+type OutputSettings struct {
+	Width  int     `json:"width,omitempty"`
+	Height int     `json:"height,omitempty"`
+	FPS    float64 `json:"fps,omitempty"`
 }
 
 // Clip references a portion of a source video used by the concat operation.
@@ -159,7 +172,7 @@ type Operation struct {
 type ComposePlan struct {
 	Width    int            `json:"width,omitempty"`
 	Height   int            `json:"height,omitempty"`
-	FPS      int            `json:"fps,omitempty"`
+	FPS      float64        `json:"fps,omitempty"`
 	Duration string         `json:"duration,omitempty"`
 	Layers   []ComposeLayer `json:"layers,omitempty"`
 	Audio    []ComposeAudio `json:"audio,omitempty"`

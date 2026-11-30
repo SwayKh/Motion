@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -11,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/SwayKh/Motion/internal/config"
+	"github.com/SwayKh/Motion/internal/ffmpeg"
 	"github.com/SwayKh/Motion/internal/mediacrypt"
 	"github.com/SwayKh/Motion/internal/models"
 	"github.com/SwayKh/Motion/internal/storage"
@@ -27,10 +29,15 @@ func requireFFmpegTools(t *testing.T) {
 
 func generateEditSource(t *testing.T, path string, withAudio bool) {
 	t.Helper()
+	generateEditSourceAtFPS(t, path, withAudio, 24)
+}
+
+func generateEditSourceAtFPS(t *testing.T, path string, withAudio bool, fps int) {
+	t.Helper()
 
 	args := []string{
 		"-hide_banner", "-loglevel", "error", "-y",
-		"-f", "lavfi", "-i", "testsrc2=size=320x240:rate=24:duration=2",
+		"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=320x240:rate=%d:duration=2", fps),
 	}
 	if withAudio {
 		args = append(args, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-shortest")
@@ -406,4 +413,438 @@ func TestProcessJobEncryptedStorageRoundTrip(t *testing.T) {
 		t.Fatalf("decrypted output missing: %v", err)
 	}
 	assertPlayable(t, decrypted)
+}
+
+func probeVideoShape(t *testing.T, path string) (int, int, float64) {
+	t.Helper()
+	output, err := exec.Command(
+		"ffprobe", "-v", "error", "-select_streams", "v:0",
+		"-show_entries", "stream=width,height,r_frame_rate",
+		"-of", "default=nw=1:nk=1",
+		path,
+	).Output()
+	if err != nil {
+		t.Fatalf("probe video shape: %v", err)
+	}
+	lines := strings.Fields(string(output))
+	if len(lines) < 3 {
+		t.Fatalf("unexpected ffprobe shape output %q", output)
+	}
+	width, err := strconv.Atoi(lines[0])
+	if err != nil {
+		t.Fatalf("parse width %q: %v", lines[0], err)
+	}
+	height, err := strconv.Atoi(lines[1])
+	if err != nil {
+		t.Fatalf("parse height %q: %v", lines[1], err)
+	}
+	parts := strings.Split(lines[2], "/")
+	if len(parts) != 2 {
+		t.Fatalf("parse frame rate %q", lines[2])
+	}
+	num, err := strconv.ParseFloat(parts[0], 64)
+	if err != nil {
+		t.Fatalf("parse frame-rate numerator %q: %v", parts[0], err)
+	}
+	den, err := strconv.ParseFloat(parts[1], 64)
+	if err != nil || den == 0 {
+		t.Fatalf("parse frame-rate denominator %q: %v", parts[1], err)
+	}
+	return width, height, num / den
+}
+
+func TestProcessJobOutputSettingsSingleClip(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "src.mp4")
+	generateEditSource(t, src, true)
+	video := &models.Video{ID: "src", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+
+	cases := []struct {
+		name   string
+		width  int
+		height int
+		fps    float64
+	}{
+		{name: "720p30", width: 1280, height: 720, fps: 30},
+		{name: "1080p24", width: 1920, height: 1080, fps: 24},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			result, err := ProcessJob(context.Background(), ProcessInput{
+				Job:     &models.Job{ID: "output-" + tc.name, VideoID: video.ID},
+				Video:   video,
+				Storage: st,
+				Request: models.ProcessRequest{
+					Operations: []models.Operation{{Type: "slice", Start: "0", End: "1"}},
+					Output:     &models.OutputSettings{Width: tc.width, Height: tc.height, FPS: tc.fps},
+				},
+			})
+			if err != nil {
+				t.Fatalf("ProcessJob: %v", err)
+			}
+			assertPlayable(t, result.OutputPath)
+			width, height, fps := probeVideoShape(t, result.OutputPath)
+			if width != tc.width || height != tc.height {
+				t.Fatalf("output shape = %dx%d, want %dx%d", width, height, tc.width, tc.height)
+			}
+			if math.Abs(fps-tc.fps) > 0.01 {
+				t.Fatalf("output fps = %.3f, want %g", fps, tc.fps)
+			}
+		})
+	}
+}
+
+func TestProcessJobOutputSettings24From30Source(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "src30.mp4")
+	generateEditSourceAtFPS(t, src, true, 30)
+	video := &models.Video{ID: "src30", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 30}
+
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "output-24-from-30", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Request: models.ProcessRequest{
+			Operations: []models.Operation{{Type: "slice", Start: "0", End: "1"}},
+			Output:     &models.OutputSettings{FPS: 24},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProcessJob: %v", err)
+	}
+	_, _, fps := probeVideoShape(t, result.OutputPath)
+	if math.Abs(fps-24) > 0.01 {
+		t.Fatalf("output fps = %.3f, want 24", fps)
+	}
+}
+
+func TestProcessJobOutputSettingsConcat(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "src.mp4")
+	generateEditSource(t, src, true)
+	video := &models.Video{ID: "src", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "concat-output", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Resolve: func(id string) (*models.Video, error) { return video, nil },
+		Request: models.ProcessRequest{
+			Operations: []models.Operation{{Type: "concat", Clips: []models.Clip{
+				{Start: "0", End: "0.5"},
+				{Start: "0.5", End: "1"},
+			}}},
+			Output: &models.OutputSettings{Width: 1280, Height: 720, FPS: 30},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ProcessJob concat: %v", err)
+	}
+	assertPlayable(t, result.OutputPath)
+	width, height, fps := probeVideoShape(t, result.OutputPath)
+	if width != 1280 || height != 720 {
+		t.Fatalf("concat output shape = %dx%d, want 1280x720", width, height)
+	}
+	if math.Abs(fps-30) > 0.01 {
+		t.Fatalf("concat output fps = %.3f, want 30", fps)
+	}
+}
+
+func TestProcessJobConcatSourceFPSFallback(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "src.mp4")
+	generateEditSource(t, src, true)
+	video := &models.Video{ID: "src", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "concat-source-fps", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Resolve: func(id string) (*models.Video, error) { return video, nil },
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "concat", Clips: []models.Clip{
+			{Start: "0", End: "0.5"},
+			{Start: "0.5", End: "1"},
+		}}}},
+	})
+	if err != nil {
+		t.Fatalf("ProcessJob concat: %v", err)
+	}
+	_, _, fps := probeVideoShape(t, result.OutputPath)
+	if math.Abs(fps-24) > 0.01 {
+		t.Fatalf("concat source-fps output = %.3f, want 24", fps)
+	}
+}
+
+func TestProcessJobSingleClipSourceFPSFallback(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "src.mp4")
+	generateEditSource(t, src, true)
+	video := &models.Video{ID: "src", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "single-source-fps", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "slice", Start: "0", End: "1"}}},
+	})
+	if err != nil {
+		t.Fatalf("ProcessJob slice: %v", err)
+	}
+	width, height, fps := probeVideoShape(t, result.OutputPath)
+	if width != 320 || height != 240 {
+		t.Fatalf("single source shape = %dx%d, want 320x240", width, height)
+	}
+	if math.Abs(fps-24) > 0.01 {
+		t.Fatalf("single source fps = %.3f, want 24", fps)
+	}
+}
+
+func probeHasStream(t *testing.T, path, kind string) bool {
+	t.Helper()
+	output, err := exec.Command(
+		"ffprobe", "-v", "error",
+		"-show_entries", "stream=codec_type",
+		"-of", "default=nw=1:nk=1",
+		path,
+	).Output()
+	if err != nil {
+		t.Fatalf("probe streams: %v", err)
+	}
+	for _, line := range strings.Split(string(output), "\n") {
+		if strings.TrimSpace(line) == kind {
+			return true
+		}
+	}
+	return false
+}
+
+func TestProcessJobComposeIncludesOverlayVideoAudio(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+
+	basePath := filepath.Join(t.TempDir(), "base.mp4")
+	generateEditSourceAtFPS(t, basePath, false, 24)
+	overlayPath := filepath.Join(t.TempDir(), "overlay.mp4")
+	generateEditSourceAtFPS(t, overlayPath, true, 24)
+
+	base := &models.Video{ID: "base", OriginalPath: basePath, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+	overlay := &models.Video{ID: "overlay", OriginalPath: overlayPath, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+	resolve := func(id string) (*models.Video, error) {
+		if id == "overlay" {
+			return overlay, nil
+		}
+		return base, nil
+	}
+
+	plan := &models.ComposePlan{
+		Width: 320, Height: 240, FPS: 24, Duration: "2", HasAudio: true,
+		Layers: []models.ComposeLayer{
+			{Kind: "video", VideoID: "base", Base: true, SourceIn: "0", SourceOut: "2", TimelineStart: "0", TimelineEnd: "2", Opacity: 1, Scale: 1},
+			{Kind: "video", VideoID: "overlay", SourceIn: "0", SourceOut: "1", TimelineStart: "0.5", TimelineEnd: "1.5", X: 0, Y: 0, Opacity: 1, Scale: 0.5},
+		},
+		Audio: []models.ComposeAudio{
+			{VideoID: "overlay", SourceIn: "0", SourceOut: "1", TimelineStart: "0.5", Volume: 1},
+		},
+	}
+
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "overlay-audio", VideoID: base.ID},
+		Video:   base,
+		Storage: st,
+		Resolve: resolve,
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "compose", Compose: plan}}},
+	})
+	if err != nil {
+		t.Fatalf("ProcessJob compose: %v", err)
+	}
+	assertPlayable(t, result.OutputPath)
+	if !probeHasStream(t, result.OutputPath, "audio") {
+		t.Fatal("compose output dropped overlay-video audio")
+	}
+}
+
+func generateHalfColorSource(t *testing.T, path, orientation string) {
+	t.Helper()
+	box := "x=160:y=0:w=160:h=240"
+	if orientation == "vertical" {
+		box = "x=0:y=120:w=320:h=120"
+	}
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", "color=c=red:s=320x240:r=24:d=1",
+		"-vf", "drawbox=" + box + ":color=blue:t=fill",
+		"-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
+		path,
+	}
+	if output, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Skipf("could not generate half-color video: %v\n%s", err, output)
+	}
+}
+
+func TestProcessJobFlipOrientations(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+
+	t.Run("horizontal", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), "horizontal.mp4")
+		generateHalfColorSource(t, src, "horizontal")
+		video := &models.Video{ID: "horizontal", OriginalPath: src, Duration: 1, Width: 320, Height: 240}
+		result, err := runEditJob(t, st, video, []models.Operation{{Type: "flip", Direction: ffmpeg.Horizontal}}, nil)
+		if err != nil {
+			t.Fatalf("horizontal flip: %v", err)
+		}
+		left := probePixel(t, result.OutputPath, 0.5, 40, 120)
+		right := probePixel(t, result.OutputPath, 0.5, 280, 120)
+		if left[2] < 150 || left[0] > 100 {
+			t.Fatalf("left pixel after hflip = %v, want blue", left)
+		}
+		if right[0] < 150 || right[2] > 100 {
+			t.Fatalf("right pixel after hflip = %v, want red", right)
+		}
+	})
+
+	t.Run("vertical", func(t *testing.T) {
+		src := filepath.Join(t.TempDir(), "vertical.mp4")
+		generateHalfColorSource(t, src, "vertical")
+		video := &models.Video{ID: "vertical", OriginalPath: src, Duration: 1, Width: 320, Height: 240}
+		result, err := runEditJob(t, st, video, []models.Operation{{Type: "flip", Direction: ffmpeg.Vertical}}, nil)
+		if err != nil {
+			t.Fatalf("vertical flip: %v", err)
+		}
+		top := probePixel(t, result.OutputPath, 0.5, 160, 40)
+		bottom := probePixel(t, result.OutputPath, 0.5, 160, 200)
+		if top[2] < 150 || top[0] > 100 {
+			t.Fatalf("top pixel after vflip = %v, want blue", top)
+		}
+		if bottom[0] < 150 || bottom[2] > 100 {
+			t.Fatalf("bottom pixel after vflip = %v, want red", bottom)
+		}
+	})
+}
+
+func generateEditSourceRate(t *testing.T, path, rate string, withAudio bool) {
+	t.Helper()
+	args := []string{
+		"-hide_banner", "-loglevel", "error", "-y",
+		"-f", "lavfi", "-i", fmt.Sprintf("testsrc2=size=320x240:rate=%s:duration=2", rate),
+	}
+	if withAudio {
+		args = append(args, "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=44100:duration=2", "-shortest")
+	}
+	args = append(args, "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p")
+	if withAudio {
+		args = append(args, "-c:a", "aac")
+	}
+	args = append(args, path)
+	if output, err := exec.Command("ffmpeg", args...).CombinedOutput(); err != nil {
+		t.Skipf("could not generate fractional-fps source: %v\n%s", err, output)
+	}
+}
+
+func TestProcessJobFractionalSourceFPS(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	const ntsc = 24000.0 / 1001.0
+	src := filepath.Join(t.TempDir(), "ntsc.mp4")
+	generateEditSourceRate(t, src, "24000/1001", true)
+	video := &models.Video{ID: "ntsc", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: ntsc}
+
+	single, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "ntsc-single", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "slice", Start: "0", End: "1"}}},
+	})
+	if err != nil {
+		t.Fatalf("single slice: %v", err)
+	}
+	_, _, singleFPS := probeVideoShape(t, single.OutputPath)
+	if math.Abs(singleFPS-ntsc) > 0.01 {
+		t.Fatalf("single fractional fps = %.6f, want %.6f", singleFPS, ntsc)
+	}
+
+	concat, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "ntsc-concat", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Resolve: func(id string) (*models.Video, error) { return video, nil },
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "concat", Clips: []models.Clip{
+			{Start: "0", End: "0.5"},
+			{Start: "0.5", End: "1"},
+		}}}},
+	})
+	if err != nil {
+		t.Fatalf("concat: %v", err)
+	}
+	_, _, concatFPS := probeVideoShape(t, concat.OutputPath)
+	if math.Abs(concatFPS-ntsc) > 0.05 {
+		t.Fatalf("concat fractional fps = %.6f, want %.6f", concatFPS, ntsc)
+	}
+}
+
+func TestProcessJobComposeFractionalFPS(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	const ntsc = 24000.0 / 1001.0
+	src := filepath.Join(t.TempDir(), "compose-ntsc.mp4")
+	generateEditSourceRate(t, src, "24000/1001", true)
+	video := &models.Video{ID: "compose-ntsc", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: ntsc}
+
+	plan := &models.ComposePlan{
+		Width: 320, Height: 240, FPS: ntsc, Duration: "1", HasAudio: true,
+		Layers: []models.ComposeLayer{
+			{Kind: "video", VideoID: video.ID, Base: true, SourceIn: "0", SourceOut: "1", TimelineStart: "0", TimelineEnd: "1", Opacity: 1, Scale: 1},
+		},
+		Audio: []models.ComposeAudio{
+			{VideoID: video.ID, SourceIn: "0", SourceOut: "1", TimelineStart: "0", Volume: 1},
+		},
+	}
+	result, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "compose-ntsc", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "compose", Compose: plan}}},
+	})
+	if err != nil {
+		t.Fatalf("compose: %v", err)
+	}
+	_, _, fps := probeVideoShape(t, result.OutputPath)
+	if math.Abs(fps-ntsc) > 0.05 {
+		t.Fatalf("compose fractional fps = %.6f, want %.6f", fps, ntsc)
+	}
+}
+
+func TestProcessJobComposeFailureDoesNotExposeInternalDetails(t *testing.T) {
+	requireFFmpegTools(t)
+	st := editStorage(t, false)
+	src := filepath.Join(t.TempDir(), "compose-failure.mp4")
+	generateEditSourceAtFPS(t, src, false, 24)
+	video := &models.Video{ID: "compose-failure", OriginalPath: src, Duration: 2, Width: 320, Height: 240, FrameRate: 24}
+
+	plan := &models.ComposePlan{
+		Width: 320, Height: 240, FPS: 24, Duration: "1", HasAudio: false,
+		Layers: []models.ComposeLayer{
+			{Kind: "video", VideoID: video.ID, Base: true, SourceIn: "0", SourceOut: "1", TimelineStart: "not-a-time", TimelineEnd: "1", Opacity: 1, Scale: 1},
+		},
+	}
+	_, err := ProcessJob(context.Background(), ProcessInput{
+		Job:     &models.Job{ID: "compose-failure", VideoID: video.ID},
+		Video:   video,
+		Storage: st,
+		Request: models.ProcessRequest{Operations: []models.Operation{{Type: "compose", Compose: plan}}},
+	})
+	if err == nil {
+		t.Fatal("invalid compose plan was accepted")
+	}
+	if err.Error() != "timeline rendering failed" {
+		t.Fatalf("compose error = %q, want a stable client-facing message", err)
+	}
+	if strings.Contains(err.Error(), st.TempDir()) || strings.Contains(err.Error(), "invalid layer start") {
+		t.Fatalf("compose error exposed internal details: %q", err)
+	}
 }

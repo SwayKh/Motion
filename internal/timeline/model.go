@@ -232,6 +232,8 @@ func (p *Project) Normalize() {
 type Asset struct {
 	ID       string
 	Duration float64
+	Width    int
+	Height   int
 	HasVideo bool
 	HasAudio bool
 	FPS      float64
