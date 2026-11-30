@@ -50,28 +50,38 @@ Configuration is via environment variables loaded by `internal/config` (see `.en
 - cleanup via `RETENTION` and `CLEANUP_INTERVAL`
 - per-job FFmpeg deadline via `JOB_TIMEOUT` (default `30m`); a hung encoder fails the job instead of blocking a worker
 - optional encryption via `MOTION_ENCRYPTION_KEY`
-- email verification via `REQUIRE_EMAIL_VERIFICATION`; set `DEV_EMAIL_OUTBOX=true` in development to write outgoing mail to `<MOTION_DATA_DIR>/outbox.log`
+- email verification via `REQUIRE_EMAIL_VERIFICATION`; set `DEV_EMAIL_OUTBOX=true` in development to write outgoing mail to `<MOTION_DATA_DIR>/outbox.log` (`SMTP_FROM` is required when `SMTP_HOST` is set, and the dev outbox is rejected in production)
+- rate limits via `RATE_LIMIT_*`; a value of `0` disables that limiter
+- SMTP delivery uses STARTTLS by default (`SMTP_REQUIRE_TLS=true`); disable it only for a trusted local relay
 
-Unset variables fall back to the defaults shown in `.env.example`. To override locally, export the variable or copy `.env.example` to `.env` and edit it.
+Unset or empty variables fall back to the defaults shown in `.env.example`. Non-empty invalid numbers, durations, booleans, ports, trusted proxies and trusted origins fail startup instead of silently using a default. The binary reads the process environment directly; it does not load `.env` automatically. Export variables in your shell, or copy and source the example file for local development:
+
+```bash
+cp .env.example .env
+set -a
+. ./.env
+set +a
+```
 
 ## Running tests
 
 ### Browser end-to-end tests
 
-`tests/e2e/` contains a Playwright/Chromium suite that exercises the real UI. It starts its own isolated server (port 18084, temporary data under `/tmp/opencode/motion-e2e` by default), generates FFmpeg fixtures, and cleans up on exit.
+`tests/e2e/` contains a Playwright suite that exercises the real UI in Chromium and Firefox. It starts its own isolated server (port 18084, temporary data under `/tmp/opencode/motion-e2e` by default), generates FFmpeg fixtures, and cleans up on exit.
 
 ```bash
 npm install
-npx playwright install chromium
+npx playwright install chromium firefox
 npm run test:e2e
 ```
 
-Useful variants: `npm run test:e2e:headed`, `npm run test:e2e:ui`, `npm run test:e2e:report`. Run one engine with `npx playwright test --project=chromium` or `--project=firefox`. Failures keep screenshots and traces under `test-results/`. Override the port or data root with `MOTION_E2E_PORT` and `MOTION_E2E_DIR`. The suite does not use Docker and does not touch real application data. The suite currently runs Chromium and Firefox; WebKit could not be launched in this environment because its system libraries are missing. See `PROJECT_BROWSER_TEST_REPORT.md` for the latest run and known manual checks.
+Useful variants: `npm run test:e2e:headed`, `npm run test:e2e:ui`, `npm run test:e2e:report`. Run one engine with `npx playwright test --project=chromium` or `--project=firefox`. Failures keep screenshots and traces under `test-results/`. Override the port or data root with `MOTION_E2E_PORT` and `MOTION_E2E_DIR`. The suite does not use Docker and does not touch real application data.
 
-Run everything:
+Run everything, including the backup/restore integration tests:
 
 ```bash
-go test ./...
+go test -count=1 ./...
+go test -race ./...
 ```
 
 Run with verbose output for API integration:
@@ -100,12 +110,14 @@ go test ./internal/rate -v
 Static checks:
 
 ```bash
+gofmt -l .
 go vet ./...
-gofmt -l $(git ls-files '*.go')
-for f in web/*.js; do node --check "$f"; done
+go build ./...
+git diff --check
+for f in web/*.js tests/e2e/*.js; do node --check "$f"; done
 ```
 
-The `gofmt` list should be empty when formatting is clean. There is no configured lint task, Makefile, or CI workflow in the repository, and there is no JavaScript test harness. Frontend changes are syntax-checked with Node and verified manually in a browser; backend behavior is covered by Go tests.
+The `gofmt` list should be empty when formatting is clean. There is no configured lint task, Makefile, or CI workflow in the repository, and there is no JavaScript unit-test harness. Frontend changes are syntax-checked with Node and covered by the Playwright browser suite; backend behavior is covered by Go tests.
 
 ### FFmpeg-dependent tests
 
@@ -159,9 +171,9 @@ docker exec motion-smoke sh -c 'command -v ffmpeg; command -v sqlite3; fc-list |
 docker compose -f /tmp/motion-smoke/docker-compose.yml down -v
 ```
 
-For the full check used for this release, see `PROJECT_RELEASE_READINESS.md`
-§4.7: health, encryption, range serving, text-overlay rendering, restart,
-Docker-mode backup/restore, and online SQLite backup.
+The smoke test can also be extended to cover health, encryption, range serving,
+text-overlay rendering, restart persistence, Docker-mode backup/restore, and
+online SQLite backup.
 
 ### Recorded result
 
@@ -279,13 +291,15 @@ Encryption migration is idempotent and processes a shared video/job output path 
 ./motion decrypt-media
 ```
 
-Both commands exit non-zero if any file or database update fails. Test the backup scripts against a temporary host directory; the destination must be empty or a previous Motion backup, so `-o .` is refused instead of deleting live data:
+Both commands exit non-zero if any file or database update fails. Test the backup scripts against a temporary host directory; the destination must be empty or a previous Motion backup, so `-o .` is refused instead of deleting live data. The backup verifies that every database-referenced media file is present; restore verifies checksums, SQLite integrity and media references before touching live data:
 
 ```bash
 ./scripts/backup.sh --host-dir /tmp/motion-test
 ./scripts/restore.sh /tmp/motion-backup-... --host-dir /tmp/motion-restore
 ./scripts/backup.sh --online --host-dir /tmp/motion-test   # needs sqlite3
 ```
+
+The scripts assume the default sibling `data/`, `uploads/` and `outputs/` layout; custom storage paths need a separate backup plan. The automated equivalent is `go test ./scripts -v`. The SQLite integrity and media-reference checks are skipped when `sqlite3` is unavailable. For host restore, keep absolute media paths stable or restore to the original path; the script refuses paths outside the restore target rather than creating a database that points at the wrong files.
 
 ## Inspecting state
 
@@ -410,7 +424,8 @@ Stop the other process, or start Motion on a different port with the `PORT` envi
 
 - Start the server from the repository root so `./web` is found. Opening `web/index.html` directly as a `file://` URL will not work because the API requests are relative and no backend is served.
 - Use the browser developer console/network panel to inspect failed requests.
-- If `/health` is reachable but the library fails, check `/videos` and `/jobs` responses. The frontend treats job history as supplemental; if `/jobs` fails, the library renders without history and retries on the next load.
+- `/health` is liveness only. If `/health` is reachable but `/ready` returns 503, check the database, volume permissions, free space and encryption key before assuming the app is usable. If the library fails, check `/videos` and `/jobs` responses. The frontend treats job history as supplemental; if `/jobs` fails, the library renders without history and retries on the next load.
+- If startup exits with a configuration error, read the named variable in the message. Values are no longer silently replaced by defaults; fix the environment or remove the variable to use its default.
 - API errors are JSON. Static-file 404s and router-generated 405s are plain text; do not assume every error is JSON.
 - The frontend polls while a job is active. There is no WebSocket/SSE, so progress depends on polling and database updates.
 
@@ -430,10 +445,12 @@ The directories are recreated on the next start. Migrations will rebuild an empt
 The repository has no contribution guide, CI configuration, or license file. A reasonable local check sequence is:
 
 ```bash
-go fmt ./...
+gofmt -l .
 go vet ./...
-go test ./...
+go build ./...
+go test -count=1 ./...
+go test -race ./...
 git diff --check
 ```
 
-Do not commit `data/`, uploaded media, generated outputs, or other runtime files. `.gitignore` only covers `*.db*`, `*.mp4`, and `*.mp3`, so uploads in other accepted formats may appear as untracked files.
+Do not commit `data/`, uploaded media, generated outputs, or other runtime files. The default data and media paths are ignored, but check `git status` before committing if you use custom storage directories.

@@ -11,14 +11,15 @@ The API is implemented with Go's `net/http` router in `internal/api/router.go`. 
 ## General behavior
 
 - API errors have the shape `{"error":"message"}`.
-- Authentication uses a session cookie (`motion_session`, `HttpOnly`, `SameSite=Lax`). All video, job, and edit-project routes require a valid session and return `401 {"error":"unauthorized"}` otherwise.
+- Authentication uses a session cookie (`motion_session`, `HttpOnly`, `SameSite=Lax`, and `Secure` when `SECURE_COOKIES` is enabled or `APP_ENV=production`). All video, job, edit-project, and timeline routes require a valid session and return `401 {"error":"unauthorized"}` otherwise.
 - Cookie-authenticated state-changing requests (`POST`/`PUT`/`DELETE`) require CSRF protection: a `motion_csrf` cookie plus a matching `X-CSRF-Token` header. `GET /api/auth/csrf` sets the cookie.
 - Resources are scoped to the authenticated user. A request for another user's video/job/edit-project returns `404` rather than revealing existence.
-- When `REQUIRE_EMAIL_VERIFICATION=true`, video/job/edit-project routes additionally require a verified email and return `403 {"error":"email verification required"}` otherwise.
+- When `REQUIRE_EMAIL_VERIFICATION=true`, video/job/edit-project routes additionally require a verified email and return `403 {"error":"verify your email address to continue"}` otherwise.
 - `POST /upload` accepts `multipart/form-data` with a file field named `video`.
-- Processing requests are JSON. The handler does not require a `Content-Type` header, but clients should send `application/json`.
+- Processing requests are JSON. The handler does not require a `Content-Type` header, but clients should send `application/json`. Bodies are limited to 1 MiB.
 - Every video/job/edit-project route is also available under an `/api` prefix (for example `GET /api/videos`).
-- CORS is restricted to the origins in `TRUSTED_ORIGINS`; credentials are only allowed for trusted origins. `OPTIONS` requests return `200 OK` with an empty body.
+- CORS is restricted to the origins in `TRUSTED_ORIGINS`; entries must be absolute `http(s)` origins, credentials are only allowed for trusted origins, and untrusted preflight requests return `403`. `OPTIONS` requests from trusted origins return `200 OK` with an empty body.
+- API responses set `Cache-Control: no-store`; stored media also uses `private, no-store`.
 - `GET` route patterns also accept `HEAD`, handled by Go's router and the file-serving path.
 - Unsupported methods return `405 Method Not Allowed` (plain text, not the JSON error shape).
 - Unknown paths fall through to the static file server for `./web`; they may return a plain-text 404 rather than JSON.
@@ -159,7 +160,7 @@ Constraints:
 
 ## `GET /health`
 
-Purpose: liveness check.
+Purpose: liveness check. It only proves the process is accepting connections.
 
 Response `200 OK`:
 
@@ -174,6 +175,31 @@ curl -s http://localhost:8080/health
 ```
 
 No error responses are produced by the handler.
+
+---
+
+## `GET /ready`
+
+Purpose: readiness check used by the container healthcheck. It verifies the
+database is reachable, the upload/output/temp directories exist and are
+writable, and encrypted media is not present without a configured encryption
+key.
+
+Response `200 OK`:
+
+```json
+{"status":"ready"}
+```
+
+Response `503 Service Unavailable`:
+
+```json
+{"error":"database is unavailable"}
+```
+
+Possible errors include `database is unavailable`, `storage is unavailable`,
+`storage is not writable`, and `encryption key is not configured for existing
+encrypted media`. `GET /api/ready` is an alias.
 
 ---
 
@@ -678,8 +704,8 @@ Responses:
   missing/unowned assets, unsupported track configuration).
 - `404` — `projectId` not found.
 - `409` — the primary video already has an active job, or its original file is gone.
-- `422` — the timeline is valid but cannot be expressed (for example no video
-  clip starts at the timeline origin). The message states which construct is
+- `422` — the timeline is valid but cannot be expressed (for example no visible
+  video track supplies a base canvas). The message states which construct is
   unsupported.
 
 The renderer picks one of two shapes automatically:
@@ -687,10 +713,10 @@ The renderer picks one of two shapes automatically:
 - **Simple path** (proven pipeline): one visible video track whose clips start at
   the origin and are contiguous. One clip becomes a `slice`, several become a
   `concat`, and audio clips become `add_audio` operations.
-- **Compose path**: anything else — several video tracks (picture-in-picture),
-  text overlays, timeline gaps, or a multi-clip join that also carries audio. The
-  job then contains a single `compose` operation describing the ordered visual
-  layers and the audio mix; the worker turns it into one FFmpeg
+- **Compose path**: multiple visible video/image/text tracks, leading or internal
+  gaps, text/image overlays, picture-in-picture, or a multi-clip join that also
+  carries audio. The job contains a single `compose` operation describing the
+  ordered visual layers and the audio mix; the worker turns it into one FFmpeg
   `filter_complex` graph (black canvas + `overlay` layers + `drawtext` + `amix`).
 
 Compose operation shape (abridged):

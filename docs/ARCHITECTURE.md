@@ -42,18 +42,18 @@ This document describes the current implementation in the repository. It is inte
 
 1. `main` sets a restrictive `0077` umask so new databases, media, backups and temp files are private.
 2. `logger.Init()` initializes stdout/stderr loggers.
-3. `config.Load()` reads and validates environment configuration.
+3. `config.Load()` reads and validates environment configuration strictly. Malformed non-empty values fail startup with an actionable error instead of silently using a default.
 4. `storage.New(cfg)` builds the storage manager (and validates the encryption key when set). `motion encrypt-media`/`decrypt-media`/`claim-legacy` run here and exit.
 5. `ensureDirectories()` creates the data directory and storage directories (upload/output/temp/preview) with `0700` permissions.
 6. When encryption is enabled, old plaintext preview-cache files are removed; previews are regenerated on demand and not cached in that mode.
 7. `db.Open("<data>/app.db")` opens SQLite with WAL journaling, a 5-second busy timeout, foreign keys on, and a single connection. The pragmas are part of the DSN so they survive connection replacement; the database and WAL/SHM files are chmodded `0600`.
 8. Migrations are applied. Startup warns when legacy videos/jobs still have a `NULL` owner; `claim-legacy <email>` assigns them explicitly.
 9. `VideoStore` and `JobStore` are constructed; `job.NewManager(jobStore, videoStore, storage, cfg.MaxGlobalConcurrentJobs, cfg.JobTimeout)` creates a manager with the configured worker count and per-job deadline.
-10. `sweepTempFiles()` removes stale scratch files, then `manager.Recover()` repairs jobs left `processing` or `cancel_requested`.
+10. `clearTempFiles()` removes every Motion-created scratch entry (`motion-*`) and `clearMigrationArtifacts()` removes interrupted `.dec`/`.enc` files only for database-referenced paths inside managed storage; `clearOutputParts()` removes orphaned hidden `.part` outputs. The temp directory is not in use before workers start, and some scratch files contain decrypted media, so all of it is removed. `manager.Recover()` then repairs jobs left `processing` or `cancel_requested`; a recovery database error is fatal.
 11. A signal-aware context listens for `SIGINT` and `SIGTERM`.
 12. `manager.Start(ctx)` launches workers; the cleanup and token-sweeper goroutines start.
-13. `http.Server` listens on `:<PORT>` (default 8080), serves `./web`, and uses a 10-second header timeout.
-14. On signal or server failure, HTTP shutdown is given 15 seconds, then `manager.Stop()` cancels workers and waits for them.
+13. `http.Server` listens on `:<PORT>` (default 8080), serves `./web`, and uses a 10-second header timeout. `/health` is liveness; `/ready` checks the database, writable storage directories and encryption-key consistency for existing encrypted media.
+14. On signal or server failure, HTTP shutdown is given 15 seconds, then `manager.Stop()` cancels workers and waits for them. A failed bind or incomplete shutdown exits non-zero so Docker/systemd does not treat it as a successful stop.
 
 The cleaner is not tied to the shutdown context. The process exits after `main` returns, so this is not a long-running leak in normal operation.
 
@@ -254,7 +254,7 @@ Queued jobs are left alone and are claimed normally. Recovery does not reconcile
    - Delete the video row, cascading all job rows through the foreign key, and commit.
 4. After the commit, remove every job artifact, the original upload, and the latest video output.
 
-Cleanup is best effort after the database commit: individual file errors are logged. Because rows are deleted before files, a database failure leaves both rows and files intact for a later attempt. A filesystem failure can leave orphaned files, but it does not leave database rows pointing at files that cleanup already removed.
+Cleanup is best effort after the database commit: individual file errors are logged. Because rows are deleted before files, a database failure leaves both rows and files intact for a later attempt. A filesystem failure can leave orphaned files, but it does not leave database rows pointing at files that cleanup already removed. Manual video deletion uses the same ordering: `VideoStore.DeleteForUser` re-checks for active jobs and deletes the video plus cascaded job rows in one transaction, then the handler removes artifacts. Manual job deletion deletes the job row transactionally before removing its output.
 
 Expiration protects active jobs and recently created or finished job history. A just-queued, just-updated, or just-finished job keeps the video alive until it has been quiet for `RETENTION`. Uploaded, queued, processing, and cancel-requested videos are never selected. Jobs are not retained independently of their video, so job history disappears when the video expires.
 
@@ -429,8 +429,11 @@ All paths are relative to the process working directory. Starting the server fro
 ## Known limitations and race conditions
 
 - Authentication, per-user ownership, CSRF, rate limiting, quotas, and an optional email-verification gate are implemented. Rate limiting is in-memory per process, so it does not coordinate across replicas.
-- CORS is restricted to `TRUSTED_ORIGINS`.
+- CORS is restricted to absolute `TRUSTED_ORIGINS`; only trusted origins receive credentialed CORS headers. Unsafe browser requests are also checked against the request origin, and a configured trusted origin must match both scheme and host.
+- `TRUSTED_PROXIES` entries are validated as IP addresses or CIDRs; malformed entries fail startup. Forwarded client addresses are only used when the direct peer is trusted.
 - The server binds all interfaces and there is no in-app TLS; use a reverse proxy.
+- Rate limiting is in-memory and per process. A configured limit of `0` disables that limiter.
+- Readiness fails when encrypted media rows exist but `MOTION_ENCRYPTION_KEY` is missing; liveness remains available for recovery work.
 - Extension and body-size checks happen before saving, while duration, resolution, and stream checks happen after upload and probing. Uploads reserve a per-user active-upload slot and enforce stored-file/byte and free-disk quotas.
 - FFmpeg runs unsandboxed with no CPU or memory limit. Each job has a wall-clock `JOB_TIMEOUT` (default 30m), including the final output save/encrypt step.
 - Encryption at rest is opt-in and covers media files, not the SQLite database. The migration writes a wrapped-key sidecar before replacing a plaintext file and removes it after the database update; interrupted runs are recoverable, and a file that is already ciphertext without a known key is reported instead of double-encrypted.
