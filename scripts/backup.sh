@@ -36,7 +36,7 @@ done
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT="${OUT:-./motion-backup-$STAMP}"
 mkdir -p "$OUT"
-OUT="$(cd "$OUT" && pwd)"
+OUT="$(cd "$OUT" && pwd -P)"
 
 MODE="host"
 CONTAINER="${MOTION_CONTAINER:-motion}"
@@ -45,7 +45,8 @@ if [[ -z "$HOST_DIR" ]] && command -v docker >/dev/null 2>&1 && docker info >/de
 fi
 HOST_DIR="${HOST_DIR:-${MOTION_HOME:-$PWD}}"
 [[ -d "$HOST_DIR" ]] || { echo "backup: $HOST_DIR does not exist" >&2; exit 1; }
-HOST_DIR="$(cd "$HOST_DIR" && pwd)"
+HOST_DIR="$(cd "$HOST_DIR" && pwd -P)"
+[[ "$HOST_DIR" != "/" ]] || { echo "backup: refusing to use / as the application directory" >&2; exit 2; }
 
 # Never let a mistyped -o delete live data. The destination must be empty or a
 # previous Motion backup (identified by its marker file), and must not be the
@@ -62,6 +63,16 @@ case "$HOST_DIR" in
     exit 2
     ;;
 esac
+# Copying a live media directory into a backup nested inside that same
+# directory can recurse or silently omit files. Refuse all managed subpaths.
+for live in data uploads outputs; do
+  case "$OUT" in
+    "$HOST_DIR/$live"|"$HOST_DIR/$live"/*)
+      echo "backup: refusing to put the backup inside $HOST_DIR/$live" >&2
+      exit 2
+      ;;
+  esac
+done
 if [[ -n "$(ls -A "$OUT" 2>/dev/null)" && ! -f "$OUT/.motion-backup" ]]; then
   echo "backup: $OUT is not empty and is not a previous Motion backup" >&2
   echo "backup: choose a new or empty output directory" >&2
@@ -75,22 +86,25 @@ if [[ "$ONLINE" -eq 1 ]]; then
   echo "WARNING: prefer stopping the service for a fully consistent snapshot." >&2
 fi
 
+IMAGE=""
 if [[ "$MODE" == "docker" ]]; then
   if ! docker inspect "$CONTAINER" >/dev/null 2>&1; then
     echo "backup: container '$CONTAINER' not found (set MOTION_CONTAINER)" >&2
     exit 1
   fi
-  if [[ "$ONLINE" -eq 0 ]]; then
-    echo "stopping $CONTAINER for a consistent snapshot..."
-    docker stop --time 20 "$CONTAINER" >/dev/null
-  fi
+  IMAGE="$(docker inspect -f '{{.Config.Image}}' "$CONTAINER")"
+  WAS_RUNNING="$(docker inspect -f '{{.State.Running}}' "$CONTAINER")"
   cleanup() {
-    if [[ "$ONLINE" -eq 0 ]]; then
+    if [[ "$ONLINE" -eq 0 && "$WAS_RUNNING" == "true" ]]; then
       echo "starting $CONTAINER..."
       docker start "$CONTAINER" >/dev/null
     fi
   }
   trap cleanup EXIT
+  if [[ "$ONLINE" -eq 0 && "$WAS_RUNNING" == "true" ]]; then
+    echo "stopping $CONTAINER for a consistent snapshot..."
+    docker stop --time 30 "$CONTAINER" >/dev/null
+  fi
   rm -rf "$OUT/data" "$OUT/uploads" "$OUT/outputs"
   if [[ "$ONLINE" -eq 1 ]]; then
     echo "copying a consistent database snapshot with sqlite3..."
@@ -106,8 +120,9 @@ if [[ "$MODE" == "docker" ]]; then
     docker cp "$CONTAINER:/app/outputs" "$OUT/outputs" >/dev/null
   fi
   # The environment file lives on the host next to the compose file.
-  if [[ -f .env ]]; then
-    cp .env "$OUT/env"
+  if [[ -f "$HOST_DIR/.env" ]]; then
+    rm -f "$OUT/env"
+    cp "$HOST_DIR/.env" "$OUT/env"
   else
     echo "WARNING: no .env found; if encryption is enabled, back up MOTION_ENCRYPTION_KEY separately." >&2
   fi
@@ -137,6 +152,7 @@ else
     done
   fi
   if [[ -f "$HOST_DIR/.env" ]]; then
+    rm -f "$OUT/env"
     cp "$HOST_DIR/.env" "$OUT/env"
   else
     echo "WARNING: no .env found; if encryption is enabled, back up MOTION_ENCRYPTION_KEY separately." >&2
@@ -149,8 +165,64 @@ if [[ ! -s "$OUT/data/app.db" ]]; then
   exit 1
 fi
 
-# Scratch and regenerable caches do not need to be kept.
+# Scratch, regenerable caches and interrupted migration temporaries do not
+# need to be kept. In particular, never put a decrypted .dec scratch file in a
+# backup.
 rm -rf "$OUT/data/tmp" "$OUT/data/previews" "$OUT/data/outbox.log"
+find "$OUT/uploads" "$OUT/outputs" -type f \( -name '*.dec' -o -name '*.enc' -o -name 'motion-ready-*' -o -name '.*.part.*' \) -delete 2>/dev/null || true
+
+# Verify that every media path referenced by the database snapshot exists in
+# the backup. This catches the common online-backup race where a file was
+# created or deleted between the database snapshot and the media copy. It also
+# catches custom storage paths that the script does not know how to copy.
+query_backup_db() {
+  if command -v sqlite3 >/dev/null 2>&1; then
+    sqlite3 "$OUT/data/app.db" "$1"
+    return
+  fi
+  if [[ "$MODE" == "docker" && -n "$IMAGE" ]]; then
+    docker run --rm --user "$(id -u):$(id -g)" --entrypoint sqlite3 -v "$OUT/data:/backup" "$IMAGE" /backup/app.db "$1"
+    return
+  fi
+  return 1
+}
+
+if command -v sqlite3 >/dev/null 2>&1 || [[ "$MODE" == "docker" && -n "$IMAGE" ]]; then
+  if ! referenced="$(query_backup_db "
+    SELECT original_path FROM videos WHERE COALESCE(original_path, '') <> ''
+    UNION SELECT output_path FROM videos WHERE COALESCE(output_path, '') <> ''
+    UNION SELECT output_path FROM jobs WHERE COALESCE(output_path, '') <> ''
+    UNION SELECT source_path FROM jobs WHERE COALESCE(source_path, '') <> '';
+  ")"; then
+    echo "backup: failed to query the database for media references" >&2
+    exit 1
+  fi
+  missing=0
+  while IFS= read -r path; do
+    [[ -n "$path" ]] || continue
+    case "$path" in
+      /app/uploads/*) rel="uploads/${path#/app/uploads/}" ;;
+      /app/outputs/*) rel="outputs/${path#/app/outputs/}" ;;
+      "$HOST_DIR"/*) rel="${path#"$HOST_DIR"/}" ;;
+      /*) rel="" ;;
+      *) rel="${path#./}" ;;
+    esac
+    if [[ -z "$rel" || "$rel" == .. || "$rel" == ../* || "$rel" == */../* ]]; then
+      echo "backup: database references $path, which is outside the copied storage directories" >&2
+      missing=1
+    elif [[ ! -f "$OUT/$rel" ]]; then
+      echo "backup: database references $path but the file is missing from the snapshot" >&2
+      missing=1
+    fi
+  done <<< "$referenced"
+  if [[ "$missing" -ne 0 ]]; then
+    echo "backup: refusing to report success; use a stopped-service backup or retry --online" >&2
+    exit 1
+  fi
+else
+  echo "WARNING: sqlite3 is unavailable; database/media consistency was not verified." >&2
+fi
+
 if [[ -f "$OUT/env" ]]; then
   chmod 600 "$OUT/env"
 fi

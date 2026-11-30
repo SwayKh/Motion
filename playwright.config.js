@@ -40,7 +40,7 @@ module.exports = defineConfig({
   ],
   webServer: {
     command: "bash tests/e2e/server.sh",
-    url: `${BASE_URL}/health`,
+    url: `${BASE_URL}/ready`,
     reuseExistingServer: false,
     timeout: 180_000,
     stdout: "pipe",

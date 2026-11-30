@@ -5,6 +5,24 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 BASE="${MOTION_E2E_DIR:-/tmp/opencode/motion-e2e}"
+TMP_ROOT="${TMPDIR:-/tmp}"
+TMP_ROOT="${TMP_ROOT%/}"
+case "$BASE" in
+  /tmp/*|/var/tmp/*|"$TMP_ROOT"/*) ;;
+  *)
+    echo "server.sh: refusing to use MOTION_E2E_DIR=$BASE outside a temporary directory" >&2
+    exit 2
+    ;;
+esac
+mkdir -p "$BASE"
+BASE="$(cd "$BASE" && pwd -P)"
+case "$BASE" in
+  /tmp/*|/var/tmp/*|"$TMP_ROOT"/*) ;;
+  *)
+    echo "server.sh: refusing to use MOTION_E2E_DIR=$BASE outside a temporary directory" >&2
+    exit 2
+    ;;
+esac
 DATA="$BASE/data"
 FIX="$BASE/fixtures"
 BIN="$BASE/motion"
